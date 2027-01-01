@@ -46,7 +46,7 @@ dp = Dispatcher()
 # ---------- Конфиг Auto SMM ----------
 DEFAULT_SMM_CONFIG = {
     "enabled": False,
-    "service_id": 5379,       # ID услуги на twiboost.com (например, TikTok лайки)
+    "service_id": 5527,       # ID услуги на twiboost.com (подписчики ТГ)
     "quantity": 100,          # Количество по умолчанию на одну ссылку
     "reply_template": "✅ Принял, [namebuy]! Запустил накрутку.\n🆔 Номер заказа: #{order_id}",
 }
@@ -314,7 +314,7 @@ def format_smm_text() -> str:
         f"🆔 Услуга (service_id): <code>{smm_cfg['service_id']}</code>\n"
         f"🔢 Кол-во (quantity): <code>{smm_cfg['quantity']}</code>\n\n"
         f"<b>Команды для быстрой настройки:</b>\n"
-        f"• <code>/smm_service 5379</code> — сменить ID услуги\n"
+        f"• <code>/smm_service 5527</code> — сменить ID услуги\n"
         f"• <code>/smm_qty 100</code> — сменить кол-во\n"
         f"• <code>/smm_add https://... [кол-во]</code> — ручной заказ"
     )
@@ -530,7 +530,7 @@ async def cb_smm_balance(callback: CallbackQuery):
 async def cmd_smm_service(message: Message):
     parts = (message.text or "").split()
     if len(parts) < 2 or not parts[1].isdigit():
-        await message.reply("Использование: <code>/smm_service 5379</code>", parse_mode="HTML")
+        await message.reply("Использование: <code>/smm_service 5527</code>", parse_mode="HTML")
         return
     smm_cfg["service_id"] = int(parts[1])
     save_smm_config(smm_cfg)
