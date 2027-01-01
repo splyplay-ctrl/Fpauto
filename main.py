@@ -32,7 +32,17 @@ WEBAPP_URL = (os.getenv("WEBAPP_URL") or "").strip()
 PORT = int(os.getenv("PORT", 8080))
 TWIBOOST_API_KEY = (os.getenv("TWIBOOST_API_KEY") or "").strip()
 TWIBOOST_API_URL = "https://twiboost.com/api/v2"
-CONFIG_PATH = pathlib.Path(os.getenv("CONFIG_PATH", "autosmm_config.json"))
+
+# ---------- Хранилище на Railway Volume (/data) ----------
+DATA_DIR = pathlib.Path(os.getenv("DATA_DIR", "/data"))
+if not DATA_DIR.exists():
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        DATA_DIR = pathlib.Path(".")
+
+CONFIG_PATH = pathlib.Path(os.getenv("CONFIG_PATH", str(DATA_DIR / "autosmm_config.json")))
+STATE_PATH = pathlib.Path(os.getenv("STATE_PATH", str(DATA_DIR / "autosmm_state.json")))
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -67,6 +77,7 @@ def load_smm_config() -> dict:
             cfg.update(data)
             if not isinstance(cfg.get("lots"), dict):
                 cfg["lots"] = {}
+            logging.info(f"Загружен конфиг Auto SMM из {CONFIG_PATH} (лотов: {len(cfg['lots'])})")
             return cfg
         except Exception as e:
             logging.error(f"Ошибка чтения конфига Auto SMM: {e}")
@@ -77,15 +88,47 @@ def save_smm_config(cfg: dict):
     try:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        logging.info(f"Конфиг Auto SMM сохранён в {CONFIG_PATH}")
     except Exception as e:
         logging.error(f"Ошибка сохранения конфига Auto SMM: {e}")
 
 
-smm_cfg = load_smm_config()
+def load_state() -> dict:
+    if STATE_PATH.exists():
+        try:
+            data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            return {
+                "processed_orders": set(data.get("processed_orders", [])),
+                "processed_links": set(data.get("processed_links", [])),
+            }
+        except Exception as e:
+            logging.error(f"Ошибка чтения state: {e}")
+    return {"processed_orders": set(), "processed_links": set()}
 
+
+def save_state():
+    try:
+        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        STATE_PATH.write_text(
+            json.dumps(
+                {
+                    "processed_orders": list(processed_orders)[-1000:],
+                    "processed_links": list(processed_links)[-1000:],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        logging.error(f"Ошибка сохранения state: {e}")
+
+
+smm_cfg = load_smm_config()
+_state = load_state()
+processed_orders: set[str] = _state["processed_orders"]
+processed_links: set[str] = _state["processed_links"]
 pending_link_chats: dict[int, dict] = {}
-processed_orders: set[str] = set()
-processed_links: set[str] = set()
 
 
 # ---------- API twiboost.com ----------
@@ -262,7 +305,7 @@ class DirectFunPay:
         return self.get_orders_raw(limit=limit, only_paid=True)
 
     def get_order_lot_id(self, order_href: str) -> str | None:
-        """Заходит на страницу заказа и достаёт цифровой ID лота любым способом."""
+        """Заходит на страницу заказа и достаёт цифровой ID лота всеми известными способами."""
         if not order_href:
             return None
         url = order_href if order_href.startswith("http") else f"https://funpay.com{order_href}"
@@ -271,20 +314,28 @@ class DirectFunPay:
             r.raise_for_status()
             html = r.text
 
-            # Вариант 1: стандартная ссылка lots/offer?id=12345678
-            m = re.search(r"lots/offer\?id=(\d+)", html)
-            if m:
-                return m.group(1)
+            patterns = [
+                r"lots/offer\?id=(\d+)",
+                r"chips/offer\?id=(\d+)",
+                r"lots/offerEdit\?node=\d+&offer=(\d+)",
+                r"lots/offerEdit\?offer=(\d+)",
+                r"offer=(\d+)",
+                r'data-offer=["\']?(\d+)',
+                r'"offer_id"\s*:\s*"?(\d+)',
+                r"offer_id=(\d+)",
+            ]
+            for pat in patterns:
+                m = re.search(pat, html)
+                if m:
+                    return m.group(1)
 
-            # Вариант 2: data-offer="12345678" или offer_id
-            m = re.search(r"data-offer=[\"']?(\d+)", html)
-            if m:
-                return m.group(1)
-
-            # Вариант 3: chips/offer?id=12345678 (игровые разделы)
-            m = re.search(r"chips/offer\?id=(\d+)", html)
-            if m:
-                return m.group(1)
+            soup = BeautifulSoup(html, "html.parser")
+            for a in soup.select("a[href]"):
+                href = a.get("href") or ""
+                if "offer" in href and "id=" in href:
+                    m = re.search(r"id=(\d+)", href)
+                    if m:
+                        return m.group(1)
         except Exception as e:
             logging.error(f"Ошибка получения lot_id со страницы {url}: {e}")
         return None
@@ -358,6 +409,31 @@ class DirectFunPay:
 fp = DirectFunPay(GOLDEN_KEY)
 
 
+# ---------- Поиск совпадения лота ----------
+def normalize_text(s: str) -> str:
+    return re.sub(r"[^a-zа-я0-9]+", " ", (s or "").lower()).strip()
+
+
+def match_lot(lot_id: str | None, desc: str) -> tuple[str | None, str]:
+    """Возвращает (matched_lot_id, причина совпадения)."""
+    lots = smm_cfg.get("lots") or {}
+    if lot_id and lot_id in lots:
+        return lot_id, "по lot_id"
+
+    desc_low = (desc or "").lower()
+    desc_norm = normalize_text(desc)
+
+    for lid, info in lots.items():
+        if lid in desc_low:
+            return lid, "lot_id в описании"
+        title = (info.get("title") or "").strip()
+        title_norm = normalize_text(title)
+        if title_norm and len(title_norm) >= 4:
+            if title_norm in desc_norm:
+                return lid, f"по названию ({title})"
+    return None, ""
+
+
 # ---------- Клавиатуры ----------
 def get_main_keyboard() -> InlineKeyboardMarkup:
     rows = []
@@ -400,12 +476,13 @@ def format_smm_text() -> str:
             )
         lots_block = "\n".join(lots_lines)
     else:
-        lots_block = "<i>Пока не добавлен ни один лот. Бот ждёт, пока ты привяжешь лот.</i>"
+        lots_block = "<i>Пока не добавлен ни один лот.</i>"
 
     return (
         f"📈 <b>Auto SMM (twiboost.com)</b>\n\n"
         f"Статус: <b>{state}</b>\n"
         f"API-ключ: {key_ok}\n"
+        f"💾 Хранилище: <code>{CONFIG_PATH}</code>\n"
         f"Ожидают ссылку: <b>{len(pending_link_chats)}</b> чат(ов)\n\n"
         f"<b>Привязанные лоты:</b>\n{lots_block}\n\n"
         f"<b>Команды управления:</b>\n"
@@ -445,6 +522,7 @@ def process_link_in_chat(chat_id: int, text: str, buyer_name: str, loop: asyncio
             return
 
         processed_links.add(dedup_key)
+        save_state()
 
         reply_text = (
             smm_cfg["started_template"]
@@ -492,21 +570,10 @@ def check_new_paid_orders(loop: asyncio.AbstractEventLoop):
             continue
 
         lot_id = fp.get_order_lot_id(o["href"])
-        logging.info(f"Проверяю заказ #{oid} от {o['buyer']} | lot_id={lot_id} | desc={o['desc']}")
-
-        matched_lot_id = None
-        if lot_id and lot_id in lots:
-            matched_lot_id = lot_id
-        else:
-            desc_low = (o["desc"] or "").lower()
-            for lid, info in lots.items():
-                title_low = (info.get("title") or "").strip().lower()
-                if lid in desc_low or (title_low and len(title_low) >= 4 and title_low in desc_low):
-                    matched_lot_id = lid
-                    break
+        matched_lot_id, reason = match_lot(lot_id, o["desc"])
+        logging.info(f"Проверяю заказ #{oid} от {o['buyer']} | lot_id={lot_id} | match={matched_lot_id} ({reason})")
 
         if not matched_lot_id:
-            logging.info(f"Заказ #{oid} пропущен (лот {lot_id} не в списке Auto SMM)")
             continue
 
         chat_id = fp.find_chat_id_by_buyer(o["buyer"])
@@ -516,6 +583,7 @@ def check_new_paid_orders(loop: asyncio.AbstractEventLoop):
 
         lot_info = lots[matched_lot_id]
         processed_orders.add(oid)
+        save_state()
         pending_link_chats[chat_id] = {
             "order_id": oid,
             "lot_id": matched_lot_id,
@@ -549,7 +617,7 @@ def check_new_paid_orders(loop: asyncio.AbstractEventLoop):
             asyncio.run_coroutine_threadsafe(
                 bot.send_message(
                     ADMIN_ID,
-                    f"🛒 <b>Заказ по лоту {matched_lot_id}!</b>\n"
+                    f"🛒 <b>Заказ по лоту {matched_lot_id}!</b> ({reason})\n"
                     f"🆔 Заказ: <code>#{oid}</code>\n"
                     f"👤 Покупатель: <b>{o['buyer']}</b> (<code>{chat_id}</code>)\n"
                     f"📩 Бот попросил у покупателя ссылку в чате.",
@@ -569,20 +637,19 @@ def build_debug_report() -> str:
         return f"❌ Ошибка получения /orders/trade: <code>{e}</code>"
 
     if not orders:
-        return "⚠️ На странице /orders/trade вообще не найдено заказов (возможно, неверный GOLDEN_KEY или список пуст)."
+        return "⚠️ На странице /orders/trade вообще не найдено заказов."
 
-    lots = smm_cfg.get("lots") or {}
-    lines = ["🧪 <b>Тест / Отладка последних заказов (/orders/trade):</b>\n"]
+    lines = [
+        "🧪 <b>Тест / Отладка последних заказов (/orders/trade):</b>",
+        f"💾 Конфиг: <code>{CONFIG_PATH}</code>\n",
+    ]
     for o in orders:
         lot_id = fp.get_order_lot_id(o["href"])
-        match_mark = "✅ СОВПАЛ" if (lot_id and lot_id in lots) else "❌ не в списке"
-        if not (lot_id and lot_id in lots):
-            desc_low = (o["desc"] or "").lower()
-            for lid, info in lots.items():
-                title_low = (info.get("title") or "").strip().lower()
-                if title_low and len(title_low) >= 4 and title_low in desc_low:
-                    match_mark = f"✅ по названию ({lid})"
-                    break
+        matched_lot_id, reason = match_lot(lot_id, o["desc"])
+        if matched_lot_id:
+            match_mark = f"✅ СОВПАЛ ({reason}, лот {matched_lot_id})"
+        else:
+            match_mark = "❌ не в списке"
 
         lines.append(
             f"• Заказ <code>#{o['order_id']}</code> | <b>{o['status']}</b>\n"
@@ -816,7 +883,7 @@ async def cmd_smm_lot_add(message: Message):
     if len(parts) < 4 or not parts[1].isdigit() or not parts[2].isdigit() or not parts[3].isdigit():
         await message.reply(
             "Использование:\n<code>/smm_lot_add LOT_ID SERVICE_ID QTY Название</code>\n"
-            "Пример: <code>/smm_lot_add 12345678 5527 100 ТГ сабы</code>",
+            "Пример: <code>/smm_lot_add 87038503 5527 100 ТГ сабы</code>",
             parse_mode="HTML",
         )
         return
@@ -832,7 +899,7 @@ async def cmd_smm_lot_add(message: Message):
     }
     save_smm_config(smm_cfg)
     await message.reply(
-        f"✅ Лот <code>{lot_id}</code> ({title}) привязан!\n"
+        f"✅ Лот <code>{lot_id}</code> ({title}) привязан и сохранён в <code>{CONFIG_PATH}</code>!\n"
         f"🔧 service_id: <code>{service_id}</code> | qty: <code>{qty}</code>",
         parse_mode="HTML",
     )
@@ -898,7 +965,8 @@ async def cb_status(callback: CallbackQuery):
             f"👤 Ник: <b>{fp.username}</b>\n"
             f"💰 Баланс: <b>{fp.balance}</b>\n"
             f"📈 Auto SMM: {'🟢 Вкл' if smm_cfg['enabled'] else '🔴 Выкл'} "
-            f"(лотов: {len(smm_cfg.get('lots', {}))})"
+            f"(лотов: {len(smm_cfg.get('lots', {}))})\n"
+            f"💾 Volume: <code>{CONFIG_PATH}</code>"
         )
     else:
         text = "❌ <b>Статус:</b> Не подключён (проверь GOLDEN_KEY)"
