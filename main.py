@@ -19,6 +19,12 @@ TG_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID"))
 GOLDEN_KEY = os.getenv("GOLDEN_KEY")
 
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
+
 bot = Bot(token=TG_TOKEN)
 dp = Dispatcher()
 
@@ -28,7 +34,7 @@ active_chat: dict[str, int | str | None] = {"chat_id": None, "name": None}
 acc = None
 runner = None
 try:
-    acc = Account(GOLDEN_KEY).get()
+    acc = Account(GOLDEN_KEY, user_agent=USER_AGENT).get()
     runner = Runner(acc)
     logging.info(f"Подключен к FunPay как: {acc.username} (Баланс: {acc.balance} {acc.currency})")
 except Exception as e:
@@ -60,11 +66,10 @@ def get_active_chat_keyboard(chat_id: int) -> InlineKeyboardMarkup:
 
 
 def get_chats_list() -> list:
-    """Получает последние чаты с FunPay."""
-    chats_dict = acc.get_chats(update=True)
-    # Берём список чатов (сортируем, чтобы свежие были сверху)
+    """Получает последние чаты напрямую со страницы чатов FunPay (без update=True)."""
+    chats_dict = acc.get_chats()
     chats = list(chats_dict.values())
-    return chats[:12]  # Показываем последние 12 чатов, чтобы не перегружать экран
+    return chats[:12]  # Показываем последние 12 чатов
 
 
 def format_chat_history(chat_id: int, limit: int = 8) -> tuple[str, str]:
@@ -100,7 +105,6 @@ def funpay_listener(loop: asyncio.AbstractEventLoop):
             if msg.author_id == acc.id:
                 continue
 
-            # Если этот чат уже открыт у тебя в боте, шлём короткое уведомление
             if active_chat["chat_id"] == msg.chat_id:
                 text_to_tg = f"🔵 <b>{msg.author}:</b> {msg.text}"
                 kb = get_active_chat_keyboard(msg.chat_id)
@@ -154,7 +158,6 @@ async def cb_list_chats(callback: CallbackQuery):
         for chat in chats:
             name = getattr(chat, "name", f"Chat {chat.id}")
             last_msg = getattr(chat, "last_message_text", "") or ""
-            # Обрезаем длинный текст, чтобы красиво поместился на кнопке
             short_msg = (last_msg[:20] + "...") if len(last_msg) > 20 else last_msg
             label = f"👤 {name}" + (f" — {short_msg}" if short_msg else "")
             buttons.append([InlineKeyboardButton(text=label, callback_data=f"open_chat:{chat.id}")])
@@ -296,7 +299,7 @@ async def send_to_active_chat(message: Message):
     """Если открыт чат, любой твой текст улетает прямо в него на FunPay."""
     chat_id = active_chat["chat_id"]
     if not chat_id:
-        return  # Нет открытого чата — игнорируем обычный текст
+        return
     if not acc:
         await message.reply("❌ Аккаунт FunPay не подключён.")
         return
