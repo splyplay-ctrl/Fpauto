@@ -13,6 +13,7 @@
       --hint: var(--tg-theme-hint-color, #7f91a4);
       --btn: var(--tg-theme-button-color, #2b5278);
       --btn-text: var(--tg-theme-button-text-color, #ffffff);
+      --link: var(--tg-theme-link-color, #6ab2f2);
       --my-msg: #2b5278;
       --other-msg: #182533;
       --border: rgba(255, 255, 255, 0.08);
@@ -29,11 +30,9 @@
       flex-direction: column;
     }
 
-    /* Экраны */
     .screen { display: none; flex-direction: column; height: 100vh; }
     .screen.active { display: flex; }
 
-    /* Шапка */
     .header {
       background: var(--secondary-bg);
       padding: 12px 16px;
@@ -52,10 +51,11 @@
       cursor: pointer;
       padding: 4px 8px;
       border-radius: 8px;
+      flex-shrink: 0;
     }
     .icon-btn:active { background: rgba(255,255,255,0.1); }
+    .icon-btn:disabled { opacity: 0.4; }
 
-    /* Список чатов */
     .chat-list {
       flex: 1;
       overflow-y: auto;
@@ -93,7 +93,6 @@
       text-overflow: ellipsis;
     }
 
-    /* Сообщения */
     .messages {
       flex: 1;
       overflow-y: auto;
@@ -123,26 +122,42 @@
       background: var(--other-msg);
       border-bottom-left-radius: 4px;
     }
+    .msg a {
+      color: var(--link);
+      text-decoration: underline;
+      word-break: break-all;
+    }
+    .msg.me a {
+      color: #a8d8ff;
+    }
+    .msg img {
+      max-width: 100%;
+      max-height: 260px;
+      border-radius: 10px;
+      display: block;
+      margin-top: 4px;
+      cursor: pointer;
+    }
 
-    /* Поле ввода */
     .input-bar {
       background: var(--secondary-bg);
-      padding: 10px 12px;
+      padding: 10px 10px;
       display: flex;
-      gap: 8px;
+      gap: 6px;
       align-items: center;
       border-top: 1px solid var(--border);
       flex-shrink: 0;
     }
-    .input-bar input {
+    .input-bar input[type="text"] {
       flex: 1;
       background: var(--bg);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 20px;
-      padding: 10px 16px;
+      padding: 10px 14px;
       font-size: 15px;
       outline: none;
+      min-width: 0;
     }
     .send-btn {
       background: var(--btn);
@@ -190,6 +205,8 @@
     </div>
     <div id="messages" class="messages"></div>
     <div class="input-bar">
+      <input type="file" id="file-input" accept="image/*" style="display:none" onchange="uploadImage(this)" />
+      <button id="attach-btn" class="icon-btn" onclick="document.getElementById('file-input').click()" title="Прикрепить фото">📎</button>
       <input id="msg-input" type="text" placeholder="Сообщение покупателю..." autocomplete="off" />
       <button id="send-btn" class="send-btn" onclick="sendMessage()">➤</button>
     </div>
@@ -202,11 +219,45 @@
 
     let currentChatId = null;
 
-    function getHeaders() {
-      return {
-        "Content-Type": "application/json",
-        "X-TG-Init-Data": tg.initData || ""
-      };
+    function getHeaders(isJson = true) {
+      const h = { "X-TG-Init-Data": tg.initData || "" };
+      if (isJson) h["Content-Type"] = "application/json";
+      return h;
+    }
+
+    function openExternal(url) {
+      if (tg.openLink) {
+        tg.openLink(url);
+      } else {
+        window.open(url, "_blank");
+      }
+    }
+
+    // Безопасно экранирует HTML и превращает ссылки в кликабельные
+    function linkify(text) {
+      const escaped = escapeHtml(text);
+      const urlRegex = /(https?:\/\/[^\s<]+)/g;
+      return escaped.replace(urlRegex, url => {
+        const cleanUrl = url.replace(/[.,;!?)]$/, "");
+        const trailing = url.slice(cleanUrl.length);
+        return `<a href="${cleanUrl}" onclick="event.preventDefault(); openExternal('${cleanUrl}');">${cleanUrl}</a>${trailing}`;
+      });
+    }
+
+    function appendMessageBubble(box, text, isMe, imageUrl = null) {
+      const div = document.createElement("div");
+      div.className = "msg " + (isMe ? "me" : "other");
+
+      let html = "";
+      if (text) {
+        html += `<div>${linkify(text)}</div>`;
+      }
+      if (imageUrl) {
+        const safeUrl = escapeHtml(imageUrl);
+        html += `<img src="${safeUrl}" alt="Фото" onclick="openExternal('${safeUrl}')" />`;
+      }
+      div.innerHTML = html || "<i>[пустое сообщение]</i>";
+      box.appendChild(div);
     }
 
     async function loadChats() {
@@ -268,10 +319,7 @@
         }
 
         data.messages.forEach(m => {
-          const div = document.createElement("div");
-          div.className = "msg " + (m.is_me ? "me" : "other");
-          div.textContent = m.text;
-          box.appendChild(div);
+          appendMessageBubble(box, m.text, m.is_me, m.image_url);
         });
         box.scrollTop = box.scrollHeight;
       } catch (e) {
@@ -297,16 +345,44 @@
 
         input.value = "";
         const box = document.getElementById("messages");
-        const div = document.createElement("div");
-        div.className = "msg me";
-        div.textContent = text;
-        box.appendChild(div);
+        appendMessageBubble(box, text, true);
         box.scrollTop = box.scrollHeight;
       } catch (e) {
         tg.showAlert("Ошибка: " + e.message);
       } finally {
         btn.disabled = false;
         input.focus();
+      }
+    }
+
+    async function uploadImage(inputEl) {
+      const file = inputEl.files[0];
+      if (!file || !currentChatId) return;
+
+      const attachBtn = document.getElementById("attach-btn");
+      attachBtn.disabled = true;
+      attachBtn.textContent = "⏳";
+
+      try {
+        const formData = new FormData();
+        formData.append("image", file);
+
+        const res = await fetch(`/api/chat/${currentChatId}/send_image`, {
+          method: "POST",
+          headers: getHeaders(false),
+          body: formData
+        });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || "Ошибка отправки фото");
+
+        // Обновляем переписку, чтобы подтянуть отправленное фото с FunPay
+        await refreshCurrentChat();
+      } catch (e) {
+        tg.showAlert("Ошибка фото: " + e.message);
+      } finally {
+        inputEl.value = "";
+        attachBtn.disabled = false;
+        attachBtn.textContent = "📎";
       }
     }
 
