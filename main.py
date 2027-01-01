@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import pathlib
 import re
 import threading
 import time
@@ -29,6 +30,9 @@ ADMIN_ID = int(os.getenv("ADMIN_ID"))
 GOLDEN_KEY = (os.getenv("GOLDEN_KEY") or "").strip()
 WEBAPP_URL = (os.getenv("WEBAPP_URL") or "").strip()
 PORT = int(os.getenv("PORT", 8080))
+TWIBOOST_API_KEY = (os.getenv("TWIBOOST_API_KEY") or "").strip()
+TWIBOOST_API_URL = "https://twiboost.com/api/v2"
+CONFIG_PATH = pathlib.Path(os.getenv("CONFIG_PATH", "autosmm_config.json"))
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -39,10 +43,78 @@ USER_AGENT = (
 bot = Bot(token=TG_TOKEN)
 dp = Dispatcher()
 
+# ---------- Конфиг Auto SMM ----------
+DEFAULT_SMM_CONFIG = {
+    "enabled": False,
+    "service_id": 5379,       # ID услуги на twiboost.com (например, TikTok лайки)
+    "quantity": 100,          # Количество по умолчанию на одну ссылку
+    "reply_template": "✅ Принял, [namebuy]! Запустил накрутку.\n🆔 Номер заказа: #{order_id}",
+}
 
+
+def load_smm_config() -> dict:
+    if CONFIG_PATH.exists():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            cfg = DEFAULT_SMM_CONFIG.copy()
+            cfg.update(data)
+            return cfg
+        except Exception as e:
+            logging.error(f"Ошибка чтения конфига Auto SMM: {e}")
+    return DEFAULT_SMM_CONFIG.copy()
+
+
+def save_smm_config(cfg: dict):
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        logging.error(f"Ошибка сохранения конфига Auto SMM: {e}")
+
+
+smm_cfg = load_smm_config()
+processed_links: set[str] = set()  # защита от повторной накрутки одной ссылки
+
+
+# ---------- API twiboost.com ----------
+class TwiBoostAPI:
+    def __init__(self, api_key: str):
+        self.api_key = api_key
+
+    def _post(self, payload: dict) -> dict:
+        if not self.api_key:
+            raise RuntimeError("Не задан TWIBOOST_API_KEY в Railway Variables")
+        data = {"key": self.api_key, **payload}
+        r = requests.post(TWIBOOST_API_URL, data=data, timeout=20)
+        r.raise_for_status()
+        res = r.json()
+        if isinstance(res, dict) and res.get("error"):
+            raise RuntimeError(str(res["error"]))
+        return res
+
+    def get_balance(self) -> dict:
+        return self._post({"action": "balance"})
+
+    def create_order(self, service_id: int, link: str, quantity: int) -> dict:
+        return self._post({
+            "action": "add",
+            "service": int(service_id),
+            "link": link,
+            "quantity": int(quantity),
+        })
+
+    def get_status(self, order_id: int) -> dict:
+        return self._post({
+            "action": "status",
+            "order": int(order_id),
+        })
+
+
+smm = TwiBoostAPI(TWIBOOST_API_KEY)
+
+
+# ---------- Прямой клиент FunPay ----------
 class DirectFunPay:
-    """Работает с FunPay напрямую через requests — без багов FunPayAPI."""
-
     def __init__(self, golden_key: str):
         self.golden_key = golden_key
         self.session = requests.Session()
@@ -55,10 +127,8 @@ class DirectFunPay:
         self.user_id = None
         self.csrf_token = None
         self.balance = "0"
-        self.currency = "₽"
 
     def refresh_profile(self):
-        """Загружает главную страницу, достаёт ник, ID, csrf-token и баланс."""
         r = self.session.get("https://funpay.com/", timeout=15)
         r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
@@ -78,9 +148,7 @@ class DirectFunPay:
 
         bal_el = soup.select_one(".badge-balance")
         if bal_el:
-            text = bal_el.get_text(strip=True)
-            self.balance = text
-            self.currency = ""
+            self.balance = bal_el.get_text(strip=True)
 
         if not self.csrf_token:
             raise RuntimeError("Не удалось получить csrf-token. Проверь GOLDEN_KEY.")
@@ -110,7 +178,6 @@ class DirectFunPay:
         r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
 
-        # Обновляем csrf_token и user_id прямо со страницы чата
         body = soup.find("body")
         if body and body.get("data-app-data"):
             try:
@@ -191,9 +258,7 @@ class DirectFunPay:
         if not self.csrf_token:
             self.refresh_profile()
 
-        files = {
-            "file": (filename, image_bytes, content_type),
-        }
+        files = {"file": (filename, image_bytes, content_type)}
         headers = {
             "X-Requested-With": "XMLHttpRequest",
             "Referer": f"https://funpay.com/chat/?node={chat_id}",
@@ -214,6 +279,7 @@ class DirectFunPay:
 fp = DirectFunPay(GOLDEN_KEY)
 
 
+# ---------- Клавиатуры ----------
 def get_main_keyboard() -> InlineKeyboardMarkup:
     rows = []
     if WEBAPP_URL:
@@ -223,12 +289,93 @@ def get_main_keyboard() -> InlineKeyboardMarkup:
                 web_app=WebAppInfo(url=WEBAPP_URL),
             )
         ])
+    rows.append([InlineKeyboardButton(text="📈 Auto SMM (twiboost)", callback_data="smm_menu")])
     rows.append([InlineKeyboardButton(text="💰 Проверить баланс", callback_data="check_balance")])
     rows.append([InlineKeyboardButton(text="📡 Статус FunPay", callback_data="check_status")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ---------- Фоновый опрос новых сообщений (без багнутого runner) ----------
+def get_smm_keyboard() -> InlineKeyboardMarkup:
+    toggle_text = "🔴 Выключить Auto SMM" if smm_cfg["enabled"] else "🟢 Включить Auto SMM"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=toggle_text, callback_data="smm_toggle")],
+        [InlineKeyboardButton(text="💰 Баланс twiboost", callback_data="smm_balance")],
+        [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back_main")],
+    ])
+
+
+def format_smm_text() -> str:
+    state = "🟢 ВКЛЮЧЁН" if smm_cfg["enabled"] else "🔴 ВЫКЛЮЧЕН"
+    key_ok = "✅ задан" if TWIBOOST_API_KEY else "❌ не задан (добавь TWIBOOST_API_KEY)"
+    return (
+        f"📈 <b>Auto SMM (twiboost.com)</b>\n\n"
+        f"Статус: <b>{state}</b>\n"
+        f"API-ключ: {key_ok}\n"
+        f"🆔 Услуга (service_id): <code>{smm_cfg['service_id']}</code>\n"
+        f"🔢 Кол-во (quantity): <code>{smm_cfg['quantity']}</code>\n\n"
+        f"<b>Команды для быстрой настройки:</b>\n"
+        f"• <code>/smm_service 5379</code> — сменить ID услуги\n"
+        f"• <code>/smm_qty 100</code> — сменить кол-во\n"
+        f"• <code>/smm_add https://... [кол-во]</code> — ручной заказ"
+    )
+
+
+# ---------- Обработка Auto SMM по сообщению ----------
+def handle_auto_smm(chat: dict, loop: asyncio.AbstractEventLoop):
+    if not smm_cfg["enabled"] or not TWIBOOST_API_KEY:
+        return
+
+    text = chat.get("last_msg") or ""
+    urls = re.findall(r"https?://[^\s]+", text)
+    if not urls:
+        return
+
+    url = urls[0].rstrip(".,;!?)")
+    chat_id = chat["id"]
+    buyer_name = chat.get("name") or "друг"
+    dedup_key = f"{chat_id}:{url}"
+    if dedup_key in processed_links:
+        return
+
+    try:
+        order_res = smm.create_order(
+            service_id=smm_cfg["service_id"],
+            link=url,
+            quantity=smm_cfg["quantity"],
+        )
+        order_id = order_res.get("order")
+        if not order_id:
+            return
+
+        processed_links.add(dedup_key)
+
+        reply_text = (
+            smm_cfg["reply_template"]
+            .replace("[namebuy]", buyer_name)
+            .replace("{order_id}", str(order_id))
+        )
+        fp.send_message(chat_id, reply_text)
+
+        notify = (
+            f"📈 <b>Auto SMM: создан заказ!</b>\n"
+            f"🆔 Заказ: <code>{order_id}</code>\n"
+            f"👤 Покупатель: <b>{buyer_name}</b> (<code>{chat_id}</code>)\n"
+            f"🔧 Услуга: <code>{smm_cfg['service_id']}</code> | Кол-во: <code>{smm_cfg['quantity']}</code>\n"
+            f"🔗 {url}"
+        )
+        asyncio.run_coroutine_threadsafe(
+            bot.send_message(ADMIN_ID, notify, parse_mode="HTML", disable_web_page_preview=True),
+            loop,
+        )
+    except Exception as e:
+        logging.error(f"Auto SMM error: {e}")
+        asyncio.run_coroutine_threadsafe(
+            bot.send_message(ADMIN_ID, f"⚠️ <b>Auto SMM ошибка</b> ({url}):\n<code>{e}</code>", parse_mode="HTML"),
+            loop,
+        )
+
+
+# ---------- Фоновый опрос чатов ----------
 def chat_watcher(loop: asyncio.AbstractEventLoop):
     last_seen: dict[int, str] = {}
     while True:
@@ -257,6 +404,7 @@ def chat_watcher(loop: asyncio.AbstractEventLoop):
                         bot.send_message(ADMIN_ID, text_to_tg, reply_markup=kb, parse_mode="HTML"),
                         loop,
                     )
+                    handle_auto_smm(c, loop)
                 last_seen[cid] = preview
         except Exception as e:
             logging.error(f"Ошибка опроса чатов: {e}")
@@ -278,7 +426,6 @@ async def api_chats(request: web.Request):
         chats = await asyncio.to_thread(fp.get_chats)
         return web.json_response({"ok": True, "chats": chats})
     except Exception as e:
-        logging.error(f"api_chats error: {e}")
         return web.json_response({"ok": False, "error": str(e)})
 
 
@@ -288,7 +435,6 @@ async def api_chat_history(request: web.Request):
         data = await asyncio.to_thread(fp.get_chat_messages, chat_id)
         return web.json_response({"ok": True, **data})
     except Exception as e:
-        logging.error(f"api_chat_history error: {e}")
         return web.json_response({"ok": False, "error": str(e)})
 
 
@@ -302,7 +448,6 @@ async def api_send_message(request: web.Request):
         await asyncio.to_thread(fp.send_message, chat_id, text)
         return web.json_response({"ok": True})
     except Exception as e:
-        logging.error(f"api_send_message error: {e}")
         return web.json_response({"ok": False, "error": str(e)})
 
 
@@ -324,7 +469,6 @@ async def api_send_image(request: web.Request):
         await asyncio.to_thread(fp.upload_and_send_image, chat_id, image_bytes, filename, content_type)
         return web.json_response({"ok": True})
     except Exception as e:
-        logging.error(f"api_send_image error: {e}")
         return web.json_response({"ok": False, "error": str(e)})
 
 
@@ -336,6 +480,90 @@ async def cmd_start(message: Message):
         reply_markup=get_main_keyboard(),
         parse_mode="HTML",
     )
+
+
+@dp.callback_query(F.from_user.id == ADMIN_ID, F.data == "back_main")
+async def cb_back_main(callback: CallbackQuery):
+    await callback.answer()
+    await callback.message.edit_text(
+        "🤖 <b>Помощник FunPay готов к работе!</b>\nВыбери действие:",
+        reply_markup=get_main_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.from_user.id == ADMIN_ID, F.data == "smm_menu")
+async def cb_smm_menu(callback: CallbackQuery):
+    await callback.answer()
+    await callback.message.edit_text(
+        format_smm_text(),
+        reply_markup=get_smm_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.from_user.id == ADMIN_ID, F.data == "smm_toggle")
+async def cb_smm_toggle(callback: CallbackQuery):
+    smm_cfg["enabled"] = not smm_cfg["enabled"]
+    save_smm_config(smm_cfg)
+    await callback.answer("Auto SMM включён" if smm_cfg["enabled"] else "Auto SMM выключен")
+    await callback.message.edit_text(
+        format_smm_text(),
+        reply_markup=get_smm_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.from_user.id == ADMIN_ID, F.data == "smm_balance")
+async def cb_smm_balance(callback: CallbackQuery):
+    await callback.answer("Проверяю баланс twiboost...")
+    try:
+        res = await asyncio.to_thread(smm.get_balance)
+        bal = res.get("balance", "?")
+        cur = res.get("currency", "")
+        await callback.message.answer(f"💰 <b>Баланс twiboost:</b> {bal} {cur}", parse_mode="HTML")
+    except Exception as e:
+        await callback.message.answer(f"❌ Ошибка twiboost: <code>{e}</code>", parse_mode="HTML")
+
+
+@dp.message(F.from_user.id == ADMIN_ID, Command("smm_service"))
+async def cmd_smm_service(message: Message):
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.reply("Использование: <code>/smm_service 5379</code>", parse_mode="HTML")
+        return
+    smm_cfg["service_id"] = int(parts[1])
+    save_smm_config(smm_cfg)
+    await message.reply(f"✅ Новый <code>service_id</code>: <b>{smm_cfg['service_id']}</b>", parse_mode="HTML")
+
+
+@dp.message(F.from_user.id == ADMIN_ID, Command("smm_qty"))
+async def cmd_smm_qty(message: Message):
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.reply("Использование: <code>/smm_qty 100</code>", parse_mode="HTML")
+        return
+    smm_cfg["quantity"] = int(parts[1])
+    save_smm_config(smm_cfg)
+    await message.reply(f"✅ Новое кол-во (<code>quantity</code>): <b>{smm_cfg['quantity']}</b>", parse_mode="HTML")
+
+
+@dp.message(F.from_user.id == ADMIN_ID, Command("smm_add"))
+async def cmd_smm_add(message: Message):
+    parts = (message.text or "").split()
+    if len(parts) < 2:
+        await message.reply("Использование: <code>/smm_add https://... [кол-во]</code>", parse_mode="HTML")
+        return
+    link = parts[1]
+    qty = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else smm_cfg["quantity"]
+    try:
+        res = await asyncio.to_thread(smm.create_order, smm_cfg["service_id"], link, qty)
+        await message.reply(
+            f"✅ <b>Заказ создан!</b>\n🆔 ID: <code>{res.get('order')}</code>\n🔢 Кол-во: <code>{qty}</code>",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        await message.reply(f"❌ Ошибка заказа: <code>{e}</code>", parse_mode="HTML")
 
 
 @dp.callback_query(F.from_user.id == ADMIN_ID, F.data == "check_balance")
@@ -360,7 +588,7 @@ async def cb_status(callback: CallbackQuery):
             f"✅ <b>Статус:</b> Подключён\n"
             f"👤 Ник: <b>{fp.username}</b>\n"
             f"💰 Баланс: <b>{fp.balance}</b>\n"
-            f"🌐 Mini App: {'✅ Настроен' if WEBAPP_URL else '⚠️ Нет WEBAPP_URL'}"
+            f"📈 Auto SMM: {'🟢 Вкл' if smm_cfg['enabled'] else '🔴 Выкл'}"
         )
     else:
         text = "❌ <b>Статус:</b> Не подключён (проверь GOLDEN_KEY)"
@@ -381,7 +609,6 @@ async def reply_to_funpay(message: Message):
 
 
 async def main():
-    # 1. Мгновенно запускаем веб-сервер (чтобы Railway не показывал заглушку)
     app = web.Application(client_max_size=15 * 1024 * 1024)
     app.router.add_get("/", handle_index)
     app.router.add_get("/health", handle_health)
@@ -396,12 +623,10 @@ async def main():
     await site.start()
     logging.info(f"Mini App сервер запущен на порту {PORT}")
 
-    # 2. Запускаем фоновый опрос чатов
     loop = asyncio.get_running_loop()
     thread = threading.Thread(target=chat_watcher, args=(loop,), daemon=True)
     thread.start()
 
-    # 3. Синяя кнопка меню в ТГ
     if WEBAPP_URL:
         await bot.set_chat_menu_button(
             menu_button=MenuButtonWebApp(text="Чаты", web_app=WebAppInfo(url=WEBAPP_URL))
