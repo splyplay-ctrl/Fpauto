@@ -224,8 +224,8 @@ class DirectFunPay:
             })
         return {"name": name, "messages": messages}
 
-    def get_paid_orders(self, limit: int = 15) -> list[dict]:
-        """Парсит оплаченные заказы на /orders/trade (включая старые, ещё не закрытые)."""
+    def get_orders_raw(self, limit: int = 15, only_paid: bool = True) -> list[dict]:
+        """Парсит заказы на /orders/trade."""
         r = self.session.get("https://funpay.com/orders/trade", timeout=15)
         r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
@@ -234,7 +234,7 @@ class DirectFunPay:
         for row in soup.select("a.tc-item")[:limit]:
             status_el = row.select_one(".tc-status")
             status_text = (status_el.get_text(strip=True) if status_el else "").lower()
-            if "оплачен" not in status_text and "paid" not in status_text:
+            if only_paid and ("оплачен" not in status_text and "paid" not in status_text):
                 continue
 
             order_el = row.select_one(".tc-order")
@@ -258,15 +258,31 @@ class DirectFunPay:
             })
         return orders
 
+    def get_paid_orders(self, limit: int = 15) -> list[dict]:
+        return self.get_orders_raw(limit=limit, only_paid=True)
+
     def get_order_lot_id(self, order_href: str) -> str | None:
-        """Заходит на страницу конкретного заказа и достаёт цифровой ID лота (lots/offer?id=...)."""
+        """Заходит на страницу заказа и достаёт цифровой ID лота любым способом."""
         if not order_href:
             return None
         url = order_href if order_href.startswith("http") else f"https://funpay.com{order_href}"
         try:
             r = self.session.get(url, timeout=15)
             r.raise_for_status()
-            m = re.search(r"lots/offer\?id=(\d+)", r.text)
+            html = r.text
+
+            # Вариант 1: стандартная ссылка lots/offer?id=12345678
+            m = re.search(r"lots/offer\?id=(\d+)", html)
+            if m:
+                return m.group(1)
+
+            # Вариант 2: data-offer="12345678" или offer_id
+            m = re.search(r"data-offer=[\"']?(\d+)", html)
+            if m:
+                return m.group(1)
+
+            # Вариант 3: chips/offer?id=12345678 (игровые разделы)
+            m = re.search(r"chips/offer\?id=(\d+)", html)
             if m:
                 return m.group(1)
         except Exception as e:
@@ -362,6 +378,7 @@ def get_smm_keyboard() -> InlineKeyboardMarkup:
     toggle_text = "🔴 Выключить Auto SMM" if smm_cfg["enabled"] else "🟢 Включить Auto SMM"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=toggle_text, callback_data="smm_toggle")],
+        [InlineKeyboardButton(text="🧪 Тест / Отладка заказов", callback_data="smm_debug")],
         [InlineKeyboardButton(text="🔄 Проверить старые заказы", callback_data="smm_scan_now")],
         [InlineKeyboardButton(text="💰 Баланс twiboost", callback_data="smm_balance")],
         [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back_main")],
@@ -393,15 +410,15 @@ def format_smm_text() -> str:
         f"<b>Привязанные лоты:</b>\n{lots_block}\n\n"
         f"<b>Команды управления:</b>\n"
         f"• <code>/smm_lot_add LOT_ID SERVICE_ID QTY Название</code>\n"
-        f"  (<code>LOT_ID</code> — цифры из <code>lots/offer?id=12345678</code>)\n"
         f"• <code>/smm_lot_del LOT_ID</code> — удалить лот\n"
+        f"• <code>/smm_debug</code> — показать все заказы и их lot_id\n"
+        f"• <code>/smm_test_lot LOT_ID</code> — тест без покупки\n"
         f"• <code>/smm_add https://... SERVICE_ID QTY</code> — ручной заказ"
     )
 
 
 # ---------- Логика Auto SMM по заказам и сообщениям ----------
 def process_link_in_chat(chat_id: int, text: str, buyer_name: str, loop: asyncio.AbstractEventLoop):
-    """Если чат в ожидании ссылки и в тексте есть URL — отправляет на twiboost."""
     if not smm_cfg["enabled"] or not TWIBOOST_API_KEY:
         return
     if chat_id not in pending_link_chats:
@@ -459,7 +476,6 @@ def process_link_in_chat(chat_id: int, text: str, buyer_name: str, loop: asyncio
 
 
 def check_new_paid_orders(loop: asyncio.AbstractEventLoop):
-    """Проверяет все оплаченные (не закрытые) заказы, включая купленные до включения Auto SMM."""
     if not smm_cfg["enabled"] or not smm_cfg.get("lots"):
         return
 
@@ -508,7 +524,6 @@ def check_new_paid_orders(loop: asyncio.AbstractEventLoop):
             "buyer": o["buyer"],
         }
 
-        # Проверяем, не прислал ли покупатель ссылку ДО того, как бот успел попросить
         already_sent_url = False
         try:
             hist = fp.get_chat_messages(chat_id, limit=10)
@@ -544,6 +559,38 @@ def check_new_paid_orders(loop: asyncio.AbstractEventLoop):
             )
         except Exception as e:
             logging.error(f"Ошибка отправки запроса ссылки: {e}")
+
+
+# ---------- Диагностика без покупок ----------
+def build_debug_report() -> str:
+    try:
+        orders = fp.get_orders_raw(limit=5, only_paid=False)
+    except Exception as e:
+        return f"❌ Ошибка получения /orders/trade: <code>{e}</code>"
+
+    if not orders:
+        return "⚠️ На странице /orders/trade вообще не найдено заказов (возможно, неверный GOLDEN_KEY или список пуст)."
+
+    lots = smm_cfg.get("lots") or {}
+    lines = ["🧪 <b>Тест / Отладка последних заказов (/orders/trade):</b>\n"]
+    for o in orders:
+        lot_id = fp.get_order_lot_id(o["href"])
+        match_mark = "✅ СОВПАЛ" if (lot_id and lot_id in lots) else "❌ не в списке"
+        if not (lot_id and lot_id in lots):
+            desc_low = (o["desc"] or "").lower()
+            for lid, info in lots.items():
+                title_low = (info.get("title") or "").strip().lower()
+                if title_low and len(title_low) >= 4 and title_low in desc_low:
+                    match_mark = f"✅ по названию ({lid})"
+                    break
+
+        lines.append(
+            f"• Заказ <code>#{o['order_id']}</code> | <b>{o['status']}</b>\n"
+            f"  👤 Покупатель: <code>{o['buyer']}</code>\n"
+            f"  🆔 Найденный lot_id: <code>{lot_id or 'НЕ НАЙДЕН'}</code> → {match_mark}\n"
+            f"  📝 Описание: <i>{o['desc'][:80]}</i>\n"
+        )
+    return "\n".join(lines)
 
 
 # ---------- Фоновый опрос чатов и заказов ----------
@@ -692,6 +739,51 @@ async def cb_smm_toggle(callback: CallbackQuery):
     await callback.message.edit_text(
         format_smm_text(),
         reply_markup=get_smm_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.from_user.id == ADMIN_ID, F.data == "smm_debug")
+async def cb_smm_debug(callback: CallbackQuery):
+    await callback.answer("Собираю отчёт по заказам...")
+    report = await asyncio.to_thread(build_debug_report)
+    await callback.message.answer(report, parse_mode="HTML")
+
+
+@dp.message(F.from_user.id == ADMIN_ID, Command("smm_debug"))
+async def cmd_smm_debug(message: Message):
+    await message.reply("⏳ Проверяю заказы на FunPay...")
+    report = await asyncio.to_thread(build_debug_report)
+    await message.reply(report, parse_mode="HTML")
+
+
+@dp.message(F.from_user.id == ADMIN_ID, Command("smm_test_lot"))
+async def cmd_smm_test_lot(message: Message):
+    parts = (message.text or "").split()
+    if len(parts) < 2:
+        await message.reply("Использование: <code>/smm_test_lot LOT_ID</code>", parse_mode="HTML")
+        return
+    lot_id = parts[1]
+    lots = smm_cfg.get("lots") or {}
+    if lot_id not in lots:
+        await message.reply(
+            f"❌ Лот <code>{lot_id}</code> НЕ найден в списке Auto SMM.\n"
+            f"Добавь его командой:\n<code>/smm_lot_add {lot_id} 5527 100 Название</code>",
+            parse_mode="HTML",
+        )
+        return
+    info = lots[lot_id]
+    ask_preview = (
+        smm_cfg["ask_link_template"]
+        .replace("[namebuy]", "ТестовыйПокупатель")
+        .replace("{order_id}", "TEST123")
+    )
+    await message.reply(
+        f"✅ <b>Тест лота <code>{lot_id}</code> пройден!</b>\n"
+        f"• Название: {info.get('title')}\n"
+        f"• service_id: <code>{info['service_id']}</code>\n"
+        f"• Кол-во: <code>{info['quantity']}</code>\n\n"
+        f"<b>Вот что бот написал бы покупателю:</b>\n{ask_preview}",
         parse_mode="HTML",
     )
 
