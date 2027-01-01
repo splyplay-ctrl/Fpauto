@@ -7,6 +7,7 @@ import threading
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from FunPayAPI import Account
 from FunPayAPI.updater.events import NewMessageEvent
@@ -28,7 +29,7 @@ USER_AGENT = (
 bot = Bot(token=TG_TOKEN)
 dp = Dispatcher()
 
-# Хранит ID открытого в данный момент чата FunPay (чтобы просто писать текст и он улетал туда)
+# Хранит ID открытого в данный момент чата FunPay
 active_chat: dict[str, int | str | None] = {"chat_id": None, "name": None}
 
 acc = None
@@ -65,29 +66,55 @@ def get_active_chat_keyboard(chat_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def get_chats_list() -> list:
-    """Получает последние чаты напрямую со страницы чатов FunPay (без update=True)."""
-    chats_dict = acc.get_chats()
-    chats = list(chats_dict.values())
-    return chats[:12]  # Показываем последние 12 чатов
+def get_chats_list() -> list[dict]:
+    """Парсит список последних чатов напрямую со страницы https://funpay.com/chat/."""
+    resp = acc.method("get", "chat/", {}, {}, raise_not_200=True)
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    chats = []
+    for item in soup.select("a.contact-item")[:12]:
+        data_id = item.get("data-id")
+        if not data_id or not data_id.isdigit():
+            continue
+
+        name_el = item.select_one(".media-user-name")
+        msg_el = item.select_one(".contact-item-message")
+
+        chats.append({
+            "id": int(data_id),
+            "name": name_el.get_text(strip=True) if name_el else f"Chat {data_id}",
+            "last_msg": msg_el.get_text(strip=True) if msg_el else "",
+        })
+
+    return chats
 
 
 def format_chat_history(chat_id: int, limit: int = 8) -> tuple[str, str]:
-    """Загружает последние сообщения из конкретного чата."""
-    chat = acc.get_chat(chat_id)
-    messages = acc.get_chat_history(chat_id)
-    name = getattr(chat, "name", f"Chat {chat_id}")
+    """Парсит последние сообщения напрямую со страницы чата https://funpay.com/chat/?node=ID."""
+    resp = acc.method("get", f"chat/?node={chat_id}", {}, {}, raise_not_200=True)
+    soup = BeautifulSoup(resp.text, "html.parser")
 
-    if not messages:
+    header_name = soup.select_one(".chat-header .media-user-name")
+    name = header_name.get_text(strip=True) if header_name else f"Chat {chat_id}"
+
+    items = soup.select(".chat-msg-item")
+    if not items:
         return name, "<i>История сообщений пуста.</i>"
 
-    recent = messages[-limit:]
     lines = []
-    for m in recent:
-        author = "Ты" if m.author_id == acc.id else (m.author or name)
-        text = m.text or "[изображение/файл]"
-        prefix = "🟢" if m.author_id == acc.id else "🔵"
-        lines.append(f"{prefix} <b>{author}:</b> {text}")
+    last_author = name
+    for item in items[-limit:]:
+        author_el = item.select_one(".media-user-name")
+        if author_el:
+            last_author = author_el.get_text(strip=True)
+
+        text_el = item.select_one(".chat-msg-text")
+        text = text_el.get_text("\n", strip=True) if text_el else "[изображение/файл]"
+
+        is_me = (last_author == acc.username)
+        prefix = "🟢" if is_me else "🔵"
+        display_author = "Ты" if is_me else last_author
+        lines.append(f"{prefix} <b>{display_author}:</b> {text}")
 
     return name, "\n".join(lines)
 
@@ -151,16 +178,16 @@ async def cb_list_chats(callback: CallbackQuery):
     try:
         chats = await asyncio.to_thread(get_chats_list)
         if not chats:
-            await callback.message.answer("Чатов пока нет.", reply_markup=get_main_keyboard())
+            await callback.message.answer("Чатов не найдено.", reply_markup=get_main_keyboard())
             return
 
         buttons = []
         for chat in chats:
-            name = getattr(chat, "name", f"Chat {chat.id}")
-            last_msg = getattr(chat, "last_message_text", "") or ""
+            name = chat["name"]
+            last_msg = chat["last_msg"]
             short_msg = (last_msg[:20] + "...") if len(last_msg) > 20 else last_msg
             label = f"👤 {name}" + (f" — {short_msg}" if short_msg else "")
-            buttons.append([InlineKeyboardButton(text=label, callback_data=f"open_chat:{chat.id}")])
+            buttons.append([InlineKeyboardButton(text=label, callback_data=f"open_chat:{chat['id']}")])
 
         buttons.append([InlineKeyboardButton(text="🔄 Обновить список", callback_data="list_chats")])
         buttons.append([InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_menu")])
@@ -278,7 +305,7 @@ async def cmd_balance(message: Message):
 
 @dp.message(F.from_user.id == ADMIN_ID, F.reply_to_message)
 async def reply_to_funpay(message: Message):
-    """Старый добрый Reply на уведомление тоже работает."""
+    """Reply на уведомление тоже работает."""
     if not acc:
         await message.reply("❌ Аккаунт FunPay не подключён.")
         return
