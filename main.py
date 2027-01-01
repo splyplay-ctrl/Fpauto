@@ -55,12 +55,7 @@ DEFAULT_SMM_CONFIG = {
         "🆔 Номер заказа twiboost: #{twi_id}\n"
         "🔢 Количество: {qty}"
     ),
-    # Словарь привязанных лотов:
-    # "lot_id": {"service_id": 5527, "quantity": 100, "title": "ТГ сабы"}
-    "lots": {
-        # Пример (можно удалить или заменить через команду /smm_lot_add):
-        # "12345678": {"service_id": 5527, "quantity": 100, "title": "Подписчики ТГ"}
-    },
+    "lots": {},
 }
 
 
@@ -88,8 +83,6 @@ def save_smm_config(cfg: dict):
 
 smm_cfg = load_smm_config()
 
-# Ожидание ссылки от покупателя:
-# chat_id -> {"order_id": str, "lot_id": str, "service_id": int, "quantity": int, "buyer": str}
 pending_link_chats: dict[int, dict] = {}
 processed_orders: set[str] = set()
 processed_links: set[str] = set()
@@ -167,7 +160,7 @@ class DirectFunPay:
             raise RuntimeError("Не удалось получить csrf-token. Проверь GOLDEN_KEY.")
         return True
 
-    def get_chats(self, limit: int = 20) -> list[dict]:
+    def get_chats(self, limit: int = 25) -> list[dict]:
         r = self.session.get("https://funpay.com/chat/", timeout=15)
         r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
@@ -231,16 +224,14 @@ class DirectFunPay:
             })
         return {"name": name, "messages": messages}
 
-    def get_paid_orders(self, limit: int = 10) -> list[dict]:
-        """Парсит последние оплаченные заказы на странице продаж (/orders/trade)."""
+    def get_paid_orders(self, limit: int = 15) -> list[dict]:
+        """Парсит оплаченные заказы на /orders/trade (включая старые, ещё не закрытые)."""
         r = self.session.get("https://funpay.com/orders/trade", timeout=15)
         r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
 
         orders = []
         for row in soup.select("a.tc-item")[:limit]:
-            # Проверяем только оплаченные (не закрытые и не возврат)
-            classes = row.get("class") or []
             status_el = row.select_one(".tc-status")
             status_text = (status_el.get_text(strip=True) if status_el else "").lower()
             if "оплачен" not in status_text and "paid" not in status_text:
@@ -254,33 +245,38 @@ class DirectFunPay:
             desc_el = row.select_one(".order-desc")
             desc_text = desc_el.get_text(" ", strip=True) if desc_el else ""
 
-            # Ищем ID лота внутри ссылки или описания
-            lot_id = None
-            lot_link = row.select_one("a[href*='lots/offer?id=']")
-            if lot_link:
-                m = re.search(r"id=(\d+)", lot_link.get("href") or "")
-                if m:
-                    lot_id = m.group(1)
-
             buyer_el = row.select_one(".media-user-name")
             buyer_name = buyer_el.get_text(strip=True) if buyer_el else ""
 
             href = row.get("href") or ""
             orders.append({
                 "order_id": order_id,
-                "lot_id": lot_id,
                 "desc": desc_text,
                 "buyer": buyer_name,
                 "href": href,
                 "status": status_text,
-                "classes": classes,
             })
         return orders
+
+    def get_order_lot_id(self, order_href: str) -> str | None:
+        """Заходит на страницу конкретного заказа и достаёт цифровой ID лота (lots/offer?id=...)."""
+        if not order_href:
+            return None
+        url = order_href if order_href.startswith("http") else f"https://funpay.com{order_href}"
+        try:
+            r = self.session.get(url, timeout=15)
+            r.raise_for_status()
+            m = re.search(r"lots/offer\?id=(\d+)", r.text)
+            if m:
+                return m.group(1)
+        except Exception as e:
+            logging.error(f"Ошибка получения lot_id со страницы {url}: {e}")
+        return None
 
     def find_chat_id_by_buyer(self, buyer_name: str) -> int | None:
         if not buyer_name:
             return None
-        for c in self.get_chats(limit=25):
+        for c in self.get_chats(limit=30):
             if c["name"].lower() == buyer_name.lower():
                 return c["id"]
         return None
@@ -366,6 +362,7 @@ def get_smm_keyboard() -> InlineKeyboardMarkup:
     toggle_text = "🔴 Выключить Auto SMM" if smm_cfg["enabled"] else "🟢 Включить Auto SMM"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=toggle_text, callback_data="smm_toggle")],
+        [InlineKeyboardButton(text="🔄 Проверить старые заказы", callback_data="smm_scan_now")],
         [InlineKeyboardButton(text="💰 Баланс twiboost", callback_data="smm_balance")],
         [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back_main")],
     ])
@@ -396,90 +393,21 @@ def format_smm_text() -> str:
         f"<b>Привязанные лоты:</b>\n{lots_block}\n\n"
         f"<b>Команды управления:</b>\n"
         f"• <code>/smm_lot_add LOT_ID SERVICE_ID QTY Название</code>\n"
-        f"  Пример: <code>/smm_lot_add 12345678 5527 100 ТГ сабы</code>\n"
+        f"  (<code>LOT_ID</code> — цифры из <code>lots/offer?id=12345678</code>)\n"
         f"• <code>/smm_lot_del LOT_ID</code> — удалить лот\n"
         f"• <code>/smm_add https://... SERVICE_ID QTY</code> — ручной заказ"
     )
 
 
 # ---------- Логика Auto SMM по заказам и сообщениям ----------
-def check_new_paid_orders(loop: asyncio.AbstractEventLoop):
-    """Ищет новые оплаченные заказы по привязанным лотам и просит у покупателя ссылку."""
-    if not smm_cfg["enabled"] or not smm_cfg.get("lots"):
-        return
-
-    try:
-        orders = fp.get_paid_orders(limit=10)
-    except Exception as e:
-        logging.error(f"Ошибка чтения заказов FunPay: {e}")
-        return
-
-    lots = smm_cfg["lots"]
-    for o in orders:
-        oid = o["order_id"]
-        if oid in processed_orders:
-            continue
-
-        # Ищем совпадение по lot_id из ссылки ИЛИ по наличию lot_id в описании
-        matched_lot_id = None
-        if o["lot_id"] and o["lot_id"] in lots:
-            matched_lot_id = o["lot_id"]
-        else:
-            for lid in lots.keys():
-                if lid in (o["desc"] or ""):
-                    matched_lot_id = lid
-                    break
-
-        if not matched_lot_id:
-            continue  # чужой лот — бот не вмешивается
-
-        chat_id = fp.find_chat_id_by_buyer(o["buyer"])
-        if not chat_id:
-            continue
-
-        lot_info = lots[matched_lot_id]
-        processed_orders.add(oid)
-        pending_link_chats[chat_id] = {
-            "order_id": oid,
-            "lot_id": matched_lot_id,
-            "service_id": int(lot_info["service_id"]),
-            "quantity": int(lot_info["quantity"]),
-            "buyer": o["buyer"],
-        }
-
-        ask_text = (
-            smm_cfg["ask_link_template"]
-            .replace("[namebuy]", o["buyer"] or "друг")
-            .replace("{order_id}", oid)
-        )
-        try:
-            fp.send_message(chat_id, ask_text)
-            asyncio.run_coroutine_threadsafe(
-                bot.send_message(
-                    ADMIN_ID,
-                    f"🛒 <b>Новый заказ по лоту {matched_lot_id}!</b>\n"
-                    f"🆔 Заказ: <code>#{oid}</code>\n"
-                    f"👤 Покупатель: <b>{o['buyer']}</b> (<code>{chat_id}</code>)\n"
-                    f"📩 Бот попросил у покупателя ссылку в чате.",
-                    parse_mode="HTML",
-                ),
-                loop,
-            )
-        except Exception as e:
-            logging.error(f"Ошибка отправки запроса ссылки: {e}")
-
-
-def handle_auto_smm_message(chat: dict, loop: asyncio.AbstractEventLoop):
-    """Если чат в списке ожидания ссылки — берёт ссылку и отправляет на twiboost."""
+def process_link_in_chat(chat_id: int, text: str, buyer_name: str, loop: asyncio.AbstractEventLoop):
+    """Если чат в ожидании ссылки и в тексте есть URL — отправляет на twiboost."""
     if not smm_cfg["enabled"] or not TWIBOOST_API_KEY:
         return
-
-    chat_id = chat["id"]
     if chat_id not in pending_link_chats:
-        return  # бот отвечает только по заказам нужных лотов!
+        return
 
-    text = chat.get("last_msg") or ""
-    urls = re.findall(r"https?://[^\s]+", text)
+    urls = re.findall(r"https?://[^\s]+", text or "")
     if not urls:
         return
 
@@ -489,7 +417,7 @@ def handle_auto_smm_message(chat: dict, loop: asyncio.AbstractEventLoop):
         return
 
     ctx = pending_link_chats.pop(chat_id)
-    buyer_name = ctx.get("buyer") or chat.get("name") or "друг"
+    buyer_name = ctx.get("buyer") or buyer_name or "друг"
     service_id = ctx["service_id"]
     qty = ctx["quantity"]
 
@@ -522,13 +450,100 @@ def handle_auto_smm_message(chat: dict, loop: asyncio.AbstractEventLoop):
             loop,
         )
     except Exception as e:
-        # Возвращаем в ожидание, чтобы можно было повторить
         pending_link_chats[chat_id] = ctx
         logging.error(f"Auto SMM error: {e}")
         asyncio.run_coroutine_threadsafe(
             bot.send_message(ADMIN_ID, f"⚠️ <b>Auto SMM ошибка</b> ({url}):\n<code>{e}</code>", parse_mode="HTML"),
             loop,
         )
+
+
+def check_new_paid_orders(loop: asyncio.AbstractEventLoop):
+    """Проверяет все оплаченные (не закрытые) заказы, включая купленные до включения Auto SMM."""
+    if not smm_cfg["enabled"] or not smm_cfg.get("lots"):
+        return
+
+    try:
+        orders = fp.get_paid_orders(limit=15)
+    except Exception as e:
+        logging.error(f"Ошибка чтения заказов FunPay: {e}")
+        return
+
+    lots = smm_cfg["lots"]
+    for o in orders:
+        oid = o["order_id"]
+        if oid in processed_orders:
+            continue
+
+        lot_id = fp.get_order_lot_id(o["href"])
+        logging.info(f"Проверяю заказ #{oid} от {o['buyer']} | lot_id={lot_id} | desc={o['desc']}")
+
+        matched_lot_id = None
+        if lot_id and lot_id in lots:
+            matched_lot_id = lot_id
+        else:
+            desc_low = (o["desc"] or "").lower()
+            for lid, info in lots.items():
+                title_low = (info.get("title") or "").strip().lower()
+                if lid in desc_low or (title_low and len(title_low) >= 4 and title_low in desc_low):
+                    matched_lot_id = lid
+                    break
+
+        if not matched_lot_id:
+            logging.info(f"Заказ #{oid} пропущен (лот {lot_id} не в списке Auto SMM)")
+            continue
+
+        chat_id = fp.find_chat_id_by_buyer(o["buyer"])
+        if not chat_id:
+            logging.warning(f"Не найден chat_id для покупателя {o['buyer']} (заказ #{oid})")
+            continue
+
+        lot_info = lots[matched_lot_id]
+        processed_orders.add(oid)
+        pending_link_chats[chat_id] = {
+            "order_id": oid,
+            "lot_id": matched_lot_id,
+            "service_id": int(lot_info["service_id"]),
+            "quantity": int(lot_info["quantity"]),
+            "buyer": o["buyer"],
+        }
+
+        # Проверяем, не прислал ли покупатель ссылку ДО того, как бот успел попросить
+        already_sent_url = False
+        try:
+            hist = fp.get_chat_messages(chat_id, limit=10)
+            for msg in reversed(hist.get("messages", [])):
+                if not msg.get("is_me") and re.search(r"https?://[^\s]+", msg.get("text") or ""):
+                    process_link_in_chat(chat_id, msg["text"], o["buyer"], loop)
+                    already_sent_url = True
+                    break
+        except Exception as e:
+            logging.error(f"Ошибка проверки истории чата {chat_id}: {e}")
+
+        if already_sent_url:
+            continue
+
+        ask_text = (
+            smm_cfg["ask_link_template"]
+            .replace("[namebuy]", o["buyer"] or "друг")
+            .replace("{order_id}", oid)
+        )
+        try:
+            fp.send_message(chat_id, ask_text)
+            logging.info(f"Запрос ссылки отправлен в чат {chat_id} по заказу #{oid}")
+            asyncio.run_coroutine_threadsafe(
+                bot.send_message(
+                    ADMIN_ID,
+                    f"🛒 <b>Заказ по лоту {matched_lot_id}!</b>\n"
+                    f"🆔 Заказ: <code>#{oid}</code>\n"
+                    f"👤 Покупатель: <b>{o['buyer']}</b> (<code>{chat_id}</code>)\n"
+                    f"📩 Бот попросил у покупателя ссылку в чате.",
+                    parse_mode="HTML",
+                ),
+                loop,
+            )
+        except Exception as e:
+            logging.error(f"Ошибка отправки запроса ссылки: {e}")
 
 
 # ---------- Фоновый опрос чатов и заказов ----------
@@ -541,7 +556,6 @@ def chat_watcher(loop: asyncio.AbstractEventLoop):
                 fp.refresh_profile()
                 logging.info(f"Подключён к FunPay: {fp.username} ({fp.balance})")
 
-            # Каждые 10 секунд проверяем чаты
             chats = fp.get_chats(limit=15)
             for c in chats:
                 cid = c["id"]
@@ -562,10 +576,9 @@ def chat_watcher(loop: asyncio.AbstractEventLoop):
                         bot.send_message(ADMIN_ID, text_to_tg, reply_markup=kb, parse_mode="HTML"),
                         loop,
                     )
-                    handle_auto_smm_message(c, loop)
+                    process_link_in_chat(cid, preview, c["name"], loop)
                 last_seen[cid] = preview
 
-            # Каждые 20 секунд проверяем новые оплаченные заказы по нужным лотам
             if tick % 2 == 0:
                 check_new_paid_orders(loop)
 
@@ -670,12 +683,27 @@ async def cb_smm_menu(callback: CallbackQuery):
 async def cb_smm_toggle(callback: CallbackQuery):
     smm_cfg["enabled"] = not smm_cfg["enabled"]
     save_smm_config(smm_cfg)
-    await callback.answer("Auto SMM включён" if smm_cfg["enabled"] else "Auto SMM выключен")
+    if smm_cfg["enabled"]:
+        await callback.answer("Auto SMM включён! Проверяю текущие заказы...")
+        loop = asyncio.get_running_loop()
+        threading.Thread(target=check_new_paid_orders, args=(loop,), daemon=True).start()
+    else:
+        await callback.answer("Auto SMM выключен")
     await callback.message.edit_text(
         format_smm_text(),
         reply_markup=get_smm_keyboard(),
         parse_mode="HTML",
     )
+
+
+@dp.callback_query(F.from_user.id == ADMIN_ID, F.data == "smm_scan_now")
+async def cb_smm_scan_now(callback: CallbackQuery):
+    if not smm_cfg["enabled"]:
+        await callback.answer("Сначала включи Auto SMM!", show_alert=True)
+        return
+    await callback.answer("Проверяю оплаченные заказы...")
+    loop = asyncio.get_running_loop()
+    threading.Thread(target=check_new_paid_orders, args=(loop,), daemon=True).start()
 
 
 @dp.callback_query(F.from_user.id == ADMIN_ID, F.data == "smm_balance")
