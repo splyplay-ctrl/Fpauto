@@ -11,6 +11,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    MenuButtonWebApp,
     Message,
     WebAppInfo,
 )
@@ -26,7 +27,6 @@ logging.basicConfig(level=logging.INFO)
 TG_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID"))
 GOLDEN_KEY = os.getenv("GOLDEN_KEY")
-# URL твоего сервиса на Railway (добавим его в Variables на шаге 3)
 WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
 PORT = int(os.getenv("PORT", 8080))
 
@@ -96,14 +96,33 @@ def get_chat_messages(chat_id: int, limit: int = 30) -> dict:
         author_el = item.select_one(".media-user-name")
         if author_el:
             last_author = author_el.get_text(strip=True)
+
         text_el = item.select_one(".chat-msg-text")
-        text = text_el.get_text("\n", strip=True) if text_el else "[изображение/файл]"
+        text = text_el.get_text("\n", strip=True) if text_el else ""
+
+        img_link = item.select_one("a.chat-img-link")
+        image_url = img_link.get("href") if img_link else None
+        if not image_url:
+            img_el = item.select_one(".chat-msg-text img, .chat-img")
+            if img_el:
+                image_url = img_el.get("src")
+
+        if not text and not image_url:
+            text = "[вложение]"
+
         messages.append({
             "author": last_author,
             "text": text,
+            "image_url": image_url,
             "is_me": (last_author == acc.username),
         })
     return {"name": name, "messages": messages}
+
+
+def upload_and_send_image(chat_id: int, image_bytes: bytes):
+    """Загружает картинку на FunPay и отправляет в чат."""
+    image_id = acc.upload_image(image_bytes)
+    acc.send_image(chat_id, image_id)
 
 
 # ---------- Веб-сервер для Mini App ----------
@@ -142,6 +161,24 @@ async def api_send_message(request: web.Request):
         if not text:
             return web.json_response({"ok": False, "error": "Пустое сообщение"})
         await asyncio.to_thread(acc.send_message, chat_id, text)
+        return web.json_response({"ok": True})
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)})
+
+
+async def api_send_image(request: web.Request):
+    if not acc:
+        return web.json_response({"ok": False, "error": "FunPay не подключён"})
+    chat_id = int(request.match_info["chat_id"])
+    try:
+        reader = await request.multipart()
+        field = await reader.next()
+        if not field or field.name != "image":
+            return web.json_response({"ok": False, "error": "Файл не найден"})
+        image_bytes = await field.read()
+        if not image_bytes:
+            return web.json_response({"ok": False, "error": "Пустой файл"})
+        await asyncio.to_thread(upload_and_send_image, chat_id, image_bytes)
         return web.json_response({"ok": True})
     except Exception as e:
         return web.json_response({"ok": False, "error": str(e)})
@@ -233,12 +270,12 @@ async def reply_to_funpay(message: Message):
 
 
 async def main():
-    # Запускаем веб-сервер Mini App
-    app = web.Application()
+    app = web.Application(client_max_size=15 * 1024 * 1024)  # до 15 МБ на фото
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/chats", api_chats)
     app.router.add_get("/api/chat/{chat_id}", api_chat_history)
     app.router.add_post("/api/chat/{chat_id}/send", api_send_message)
+    app.router.add_post("/api/chat/{chat_id}/send_image", api_send_image)
 
     web_runner = web.AppRunner(app)
     await web_runner.setup()
@@ -246,12 +283,15 @@ async def main():
     await site.start()
     logging.info(f"Mini App сервер запущен на порту {PORT}")
 
-    # Запускаем слушатель FunPay
+    if WEBAPP_URL:
+        await bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(text="Чаты", web_app=WebAppInfo(url=WEBAPP_URL))
+        )
+
     loop = asyncio.get_running_loop()
     thread = threading.Thread(target=funpay_listener, args=(loop,), daemon=True)
     thread.start()
 
-    # Запускаем Telegram-бота
     logging.info("Telegram-бот запущен!")
     await dp.start_polling(bot)
 
