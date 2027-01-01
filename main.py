@@ -73,7 +73,7 @@ def save_smm_config(cfg: dict):
 
 
 smm_cfg = load_smm_config()
-processed_links: set[str] = set()  # защита от повторной накрутки одной ссылки
+processed_links: set[str] = set()
 
 
 # ---------- API twiboost.com ----------
@@ -101,12 +101,6 @@ class TwiBoostAPI:
             "service": int(service_id),
             "link": link,
             "quantity": int(quantity),
-        })
-
-    def get_status(self, order_id: int) -> dict:
-        return self._post({
-            "action": "status",
-            "order": int(order_id),
         })
 
 
@@ -320,7 +314,7 @@ def format_smm_text() -> str:
     )
 
 
-# ---------- Обработка Auto SMM по сообщению ----------
+# ---------- Обработка Auto SMM ----------
 def handle_auto_smm(chat: dict, loop: asyncio.AbstractEventLoop):
     if not smm_cfg["enabled"] or not TWIBOOST_API_KEY:
         return
