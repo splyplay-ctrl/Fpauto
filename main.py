@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import tempfile
 import threading
 
 from aiohttp import web
@@ -41,12 +42,17 @@ dp = Dispatcher()
 
 acc = None
 runner = None
-try:
-    acc = Account(GOLDEN_KEY, user_agent=USER_AGENT).get()
-    runner = Runner(acc)
-    logging.info(f"Подключен к FunPay как: {acc.username} (Баланс: {acc.balance} {acc.currency})")
-except Exception as e:
-    logging.error(f"Ошибка при авторизации в FunPay: {e}")
+
+
+def init_funpay():
+    """Подключается к FunPay в фоне, чтобы не блокировать запуск веб-сервера Railway."""
+    global acc, runner
+    try:
+        acc = Account(GOLDEN_KEY, user_agent=USER_AGENT).get()
+        runner = Runner(acc)
+        logging.info(f"Подключен к FunPay как: {acc.username} (Баланс: {acc.balance} {acc.currency})")
+    except Exception as e:
+        logging.error(f"Ошибка при авторизации в FunPay: {e}")
 
 
 def get_main_keyboard() -> InlineKeyboardMarkup:
@@ -119,10 +125,18 @@ def get_chat_messages(chat_id: int, limit: int = 30) -> dict:
     return {"name": name, "messages": messages}
 
 
-def upload_and_send_image(chat_id: int, image_bytes: bytes):
-    """Загружает картинку на FunPay и отправляет в чат."""
-    image_id = acc.upload_image(image_bytes)
-    acc.send_image(chat_id, image_id)
+def upload_and_send_image(chat_id: int, image_bytes: bytes, ext: str = ".jpg"):
+    """Сохраняет картинку во временный файл, загружает на FunPay и отправляет в чат."""
+    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
+        tmp.write(image_bytes)
+        tmp_path = tmp.name
+
+    try:
+        image_id = acc.upload_image(tmp_path)
+        acc.send_image(chat_id, image_id)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 
 # ---------- Веб-сервер для Mini App ----------
@@ -130,9 +144,13 @@ async def handle_index(request: web.Request):
     return web.FileResponse("index.html")
 
 
+async def handle_health(request: web.Request):
+    return web.json_response({"ok": True, "funpay_connected": acc is not None})
+
+
 async def api_chats(request: web.Request):
     if not acc:
-        return web.json_response({"ok": False, "error": "FunPay не подключён"})
+        return web.json_response({"ok": False, "error": "FunPay ещё подключается или не подключён"})
     try:
         chats = await asyncio.to_thread(get_chats_list)
         return web.json_response({"ok": True, "chats": chats})
@@ -175,10 +193,15 @@ async def api_send_image(request: web.Request):
         field = await reader.next()
         if not field or field.name != "image":
             return web.json_response({"ok": False, "error": "Файл не найден"})
-        image_bytes = await field.read()
+
+        filename = field.filename or "photo.jpg"
+        ext = os.path.splitext(filename)[1] or ".jpg"
+        image_bytes = bytes(await field.read())
+
         if not image_bytes:
             return web.json_response({"ok": False, "error": "Пустой файл"})
-        await asyncio.to_thread(upload_and_send_image, chat_id, image_bytes)
+
+        await asyncio.to_thread(upload_and_send_image, chat_id, image_bytes, ext)
         return web.json_response({"ok": True})
     except Exception as e:
         return web.json_response({"ok": False, "error": str(e)})
@@ -186,6 +209,8 @@ async def api_send_image(request: web.Request):
 
 # ---------- Слушатель новых сообщений ----------
 def funpay_listener(loop: asyncio.AbstractEventLoop):
+    # Подключаемся к FunPay внутри потока, чтобы старт сервера был мгновенным
+    init_funpay()
     if not runner or not acc:
         return
     logging.info("Слушатель событий FunPay запущен (requests_delay=8.0)...")
@@ -250,7 +275,7 @@ async def cb_status(callback: CallbackQuery):
             f"🌐 Mini App: {'✅ Настроен' if WEBAPP_URL else '⚠️ Добавь WEBAPP_URL в Variables'}"
         )
     else:
-        text = "❌ <b>Статус:</b> Не подключён"
+        text = "❌ <b>Статус:</b> Не подключён (или ещё подключается)"
     await callback.message.answer(text, reply_markup=get_main_keyboard(), parse_mode="HTML")
 
 
@@ -270,8 +295,10 @@ async def reply_to_funpay(message: Message):
 
 
 async def main():
-    app = web.Application(client_max_size=15 * 1024 * 1024)  # до 15 МБ на фото
+    # 1. Сначала мгновенно поднимаем веб-сервер, чтобы Railway не ругался и не показывал заглушку
+    app = web.Application(client_max_size=15 * 1024 * 1024)
     app.router.add_get("/", handle_index)
+    app.router.add_get("/health", handle_health)
     app.router.add_get("/api/chats", api_chats)
     app.router.add_get("/api/chat/{chat_id}", api_chat_history)
     app.router.add_post("/api/chat/{chat_id}/send", api_send_message)
@@ -283,15 +310,18 @@ async def main():
     await site.start()
     logging.info(f"Mini App сервер запущен на порту {PORT}")
 
+    # 2. Запускаем подключение и слушатель FunPay в фоне
+    loop = asyncio.get_running_loop()
+    thread = threading.Thread(target=funpay_listener, args=(loop,), daemon=True)
+    thread.start()
+
+    # 3. Выставляем синюю кнопку меню в ТГ
     if WEBAPP_URL:
         await bot.set_chat_menu_button(
             menu_button=MenuButtonWebApp(text="Чаты", web_app=WebAppInfo(url=WEBAPP_URL))
         )
 
-    loop = asyncio.get_running_loop()
-    thread = threading.Thread(target=funpay_listener, args=(loop,), daemon=True)
-    thread.start()
-
+    # 4. Запускаем Telegram-бота
     logging.info("Telegram-бот запущен!")
     await dp.start_polling(bot)
 
