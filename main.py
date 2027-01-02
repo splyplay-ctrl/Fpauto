@@ -112,6 +112,7 @@ def save_users_db():
 users_db: dict = load_users_db()
 fp_clients: dict[int, "DirectFunPay"] = {}
 awaiting_golden_key: set[int] = set()
+awaiting_smm_key: set[int] = set()
 pending_link_chats: dict[int, dict[int, dict]] = {}  # uid -> {chat_id: ctx}
 
 
@@ -131,10 +132,26 @@ def get_user_record(uid: int) -> dict:
     else:
         for k, v in DEFAULT_USER_SMM.items():
             rec["smm_cfg"].setdefault(k, json.loads(json.dumps(v)))
+    rec.setdefault("smm_api_key", "")
     rec.setdefault("processed_orders", [])
     rec.setdefault("processed_links", [])
     rec.setdefault("active_orders", {})
     return rec
+
+
+def get_user_smm_key(uid: int) -> str:
+    """Для ADMIN_ID берём ключ из Variables, для остальных — из users_data.json."""
+    if uid == ADMIN_ID and TWIBOOST_API_KEY:
+        return TWIBOOST_API_KEY
+    rec = get_user_record(uid)
+    return (rec.get("smm_api_key") or "").strip()
+
+
+def get_user_smm(uid: int) -> "TwiBoostAPI | None":
+    key = get_user_smm_key(uid)
+    if not key:
+        return None
+    return TwiBoostAPI(key)
 
 
 def get_user_fp(uid: int) -> "DirectFunPay | None":
@@ -522,7 +539,13 @@ def format_smm_text(uid: int) -> str:
     rec = get_user_record(uid)
     cfg = rec["smm_cfg"]
     state = "🟢 ВКЛЮЧЁН" if cfg["enabled"] else "🔴 ВЫКЛЮЧЕН"
-    key_ok = "✅ задан" if TWIBOOST_API_KEY else "❌ не задан"
+    ukey = get_user_smm_key(uid)
+    if uid == ADMIN_ID and TWIBOOST_API_KEY:
+        key_ok = "✅ задан (из Variables админа)"
+    elif ukey:
+        key_ok = "✅ задан (твой личный)"
+    else:
+        key_ok = "❌ не задан"
     lots = cfg.get("lots") or {}
     pending_cnt = len(get_user_pending(uid))
     active_cnt = len(rec.get("active_orders") or {})
@@ -574,7 +597,8 @@ STATUS_RU = {
 def process_link_in_chat(uid: int, fp: DirectFunPay, chat_id: int, text: str, buyer_name: str, loop: asyncio.AbstractEventLoop):
     rec = get_user_record(uid)
     cfg = rec["smm_cfg"]
-    if not cfg["enabled"] or not TWIBOOST_API_KEY:
+    user_smm = get_user_smm(uid)
+    if not cfg["enabled"] or not user_smm:
         return
     pend = get_user_pending(uid)
     if chat_id not in pend:
@@ -595,7 +619,7 @@ def process_link_in_chat(uid: int, fp: DirectFunPay, chat_id: int, text: str, bu
     qty = ctx["quantity"]
 
     try:
-        order_res = smm.create_order(service_id=service_id, link=url, quantity=qty)
+        order_res = user_smm.create_order(service_id=service_id, link=url, quantity=qty)
         api_id = order_res.get("order")
         if not api_id:
             return
@@ -664,7 +688,11 @@ def handle_chat_command(uid: int, fp: DirectFunPay, chat_id: int, text: str) -> 
         return True
 
     try:
-        st = smm.get_order_status(ao["api_order_id"])
+        user_smm = get_user_smm(uid)
+        if not user_smm:
+            fp.send_message(chat_id, "⚠️ API-ключ сервиса не настроен.")
+            return True
+        st = user_smm.get_order_status(ao["api_order_id"])
         raw_status = str(st.get("status") or "").strip().lower()
         status_ru = STATUS_RU.get(raw_status, st.get("status") or "В обработке")
         remains = st.get("remains")
@@ -689,14 +717,15 @@ def handle_chat_command(uid: int, fp: DirectFunPay, chat_id: int, text: str) -> 
 def check_active_orders(uid: int, fp: DirectFunPay, loop: asyncio.AbstractEventLoop):
     rec = get_user_record(uid)
     cfg = rec["smm_cfg"]
-    if not cfg["enabled"] or not rec["active_orders"]:
+    user_smm = get_user_smm(uid)
+    if not cfg["enabled"] or not rec["active_orders"] or not user_smm:
         return
 
     changed = False
     for chat_key, ao in list(rec["active_orders"].items()):
         chat_id = int(chat_key)
         try:
-            st = smm.get_order_status(ao["api_order_id"])
+            st = user_smm.get_order_status(ao["api_order_id"])
         except Exception as e:
             logging.error(f"[{uid}] Ошибка статуса заказа #{ao['order_id']}: {e}")
             continue
@@ -829,24 +858,42 @@ def build_debug_report(uid: int) -> str:
     if not fp:
         return "🔑 Сначала привяжи свой GOLDEN_KEY командой /set_key"
 
+    lots = get_user_record(uid)["smm_cfg"].get("lots") or {}
+    lines = [
+        "🧪 <b>Проверка лотов по ID и заказов:</b>",
+        f"💾 Хранилище: <code>{USERS_PATH}</code> (лотов: <b>{len(lots)}</b>)\n",
+    ]
+
+    if not lots:
+        lines.append("⚠️ <b>У тебя ещё не добавлен ни один лот!</b>")
+        lines.append("Добавь лот: <code>/smm_lot_add LOT_ID SERVICE_ID QTY Название</code>\n")
+    else:
+        lines.append("<b>1) Проверка лотов на FunPay (/lots/offer?id=...):</b>")
+        for lid, info in lots.items():
+            fetched = fp.get_lot_titles(lid, fresh=True)
+            if fetched:
+                lines.append(
+                    f"  ✅ Лот <code>{lid}</code> НАЙДЕН\n"
+                    f"     • На FunPay: <i>{fetched[0][:70]}</i>\n"
+                    f"     • В боте: <i>{info.get('title')}</i> (service <code>{info['service_id']}</code>, qty <code>{info['quantity']}</code>)"
+                )
+            else:
+                lines.append(
+                    f"  ❌ Лот <code>{lid}</code> НЕ НАЙДЕН на FunPay (проверь ID лота)\n"
+                    f"     • В боте: <i>{info.get('title')}</i>"
+                )
+        lines.append("")
+
+    lines.append("<b>2) Последние заказы (/orders/trade):</b>")
     try:
         orders = fp.get_orders_raw(limit=5, only_paid=False)
     except Exception as e:
-        return f"❌ Ошибка получения /orders/trade: <code>{e}</code>"
+        lines.append(f"❌ Ошибка получения /orders/trade: <code>{e}</code>")
+        return "\n".join(lines)
 
     if not orders:
-        return "⚠️ На странице /orders/trade вообще не найдено заказов."
-
-    lots = get_user_record(uid)["smm_cfg"].get("lots") or {}
-    lines = [
-        "🧪 <b>Тест / Отладка последних заказов (/orders/trade):</b>",
-        f"💾 Хранилище: <code>{USERS_PATH}</code> (лотов: <b>{len(lots)}</b>)\n",
-    ]
-    if lots:
-        lines.append("<b>Твои лоты в конфиге:</b>")
-        for lid, info in lots.items():
-            lines.append(f"  • <code>{lid}</code> — <i>{info.get('title')}</i>")
-        lines.append("")
+        lines.append("<i>Активных или недавних заказов сейчас нет.</i>")
+        return "\n".join(lines)
 
     for o in orders:
         matched_lot_id, reason = match_lot(uid, fp, None, o["desc"])
@@ -1089,6 +1136,15 @@ async def cb_back_main(callback: CallbackQuery):
 async def cb_smm_menu(callback: CallbackQuery):
     uid = callback.from_user.id
     await callback.answer()
+    if not get_user_smm_key(uid):
+        awaiting_smm_key.add(uid)
+        await callback.message.answer(
+            "🔑 <b>Для работы Auto SMM пришли свой личный API-ключ от сервиса.</b>\n\n"
+            "• Ключ сохраняется отдельно только для твоего аккаунта.\n"
+            "• После проверки я сразу удалю твоё сообщение с ключом.",
+            parse_mode="HTML",
+        )
+        return
     await callback.message.edit_text(
         format_smm_text(uid),
         reply_markup=get_smm_keyboard(uid),
@@ -1154,9 +1210,14 @@ async def cb_smm_scan_now(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "smm_balance")
 async def cb_smm_balance(callback: CallbackQuery):
+    uid = callback.from_user.id
+    user_smm = get_user_smm(uid)
+    if not user_smm:
+        await callback.answer("Сначала задай свой API-ключ!", show_alert=True)
+        return
     await callback.answer("Проверяю баланс...")
     try:
-        res = await asyncio.to_thread(smm.get_balance)
+        res = await asyncio.to_thread(user_smm.get_balance)
         bal = res.get("balance", "?")
         cur = res.get("currency", "")
         await callback.message.answer(f"💰 <b>Баланс сервиса:</b> {bal} {cur}", parse_mode="HTML")
@@ -1278,6 +1339,42 @@ async def handle_golden_key_input(message: Message):
         return
 
     rec = get_user_record(uid)
+
+    # Если бот ждёт личный API-ключ для Auto SMM
+    if uid in awaiting_smm_key:
+        try:
+            await message.delete()
+        except Exception:
+            pass
+
+        api_key = text.strip()
+        if len(api_key) < 10 or " " in api_key:
+            await message.answer("⚠️ Пришли валидный API-ключ одной строкой без пробелов.")
+            return
+
+        status_msg = await message.answer("⏳ Проверяю API-ключ...")
+        try:
+            test_api = TwiBoostAPI(api_key)
+            res = await asyncio.to_thread(test_api.get_balance)
+            bal = res.get("balance", "?")
+            cur = res.get("currency", "")
+        except Exception as e:
+            await status_msg.edit_text(
+                f"❌ Неверный API-ключ или ошибка сервиса:\n<code>{e}</code>\n\n"
+                "Попробуй прислать другой ключ.",
+                parse_mode="HTML",
+            )
+            return
+
+        rec["smm_api_key"] = api_key
+        awaiting_smm_key.discard(uid)
+        save_users_db()
+        await status_msg.edit_text(
+            f"✅ <b>API-ключ сохранён!</b>\n💰 Баланс: <b>{bal} {cur}</b>",
+            reply_markup=get_smm_keyboard(uid),
+            parse_mode="HTML",
+        )
+        return
     if uid not in awaiting_golden_key and (rec.get("golden_key") or "").strip():
         return
 
