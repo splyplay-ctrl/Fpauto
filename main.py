@@ -23,7 +23,10 @@ from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 load_dotenv()
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
 
 TG_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID"))
@@ -304,10 +307,15 @@ class DirectFunPay:
     def get_paid_orders(self, limit: int = 15) -> list[dict]:
         return self.get_orders_raw(limit=limit, only_paid=True)
 
-    def get_order_lot_id(self, order_href: str) -> str | None:
-        """Заходит на страницу заказа и достаёт цифровой ID лота всеми известными способами."""
+    def get_order_lot_id(self, order_href: str, order_id: str = "") -> str | None:
+        """
+        Заходит на страницу заказа и достаёт цифровой ID лота.
+        Также пишет ПОДРОБНУЮ причину в консоль, если lot_id не найден.
+        """
         if not order_href:
+            logging.warning(f"[DEBUG LOT_ID] #{order_id}: пустой order_href")
             return None
+
         url = order_href if order_href.startswith("http") else f"https://funpay.com{order_href}"
         try:
             r = self.session.get(url, timeout=15)
@@ -315,29 +323,50 @@ class DirectFunPay:
             html = r.text
 
             patterns = [
-                r"lots/offer\?id=(\d+)",
-                r"chips/offer\?id=(\d+)",
-                r"lots/offerEdit\?node=\d+&offer=(\d+)",
-                r"lots/offerEdit\?offer=(\d+)",
-                r"offer=(\d+)",
-                r'data-offer=["\']?(\d+)',
-                r'"offer_id"\s*:\s*"?(\d+)',
-                r"offer_id=(\d+)",
+                ("lots/offer?id=", r"lots/offer\?id=(\d+)"),
+                ("chips/offer?id=", r"chips/offer\?id=(\d+)"),
+                ("offerEdit?node=&offer=", r"lots/offerEdit\?node=\d+&offer=(\d+)"),
+                ("offerEdit?offer=", r"lots/offerEdit\?offer=(\d+)"),
+                ("offer=", r"offer=(\d+)"),
+                ("data-offer=", r'data-offer=["\']?(\d+)'),
+                ('"offer_id":', r'"offer_id"\s*:\s*"?(\d+)'),
+                ("offer_id=", r"offer_id=(\d+)"),
             ]
-            for pat in patterns:
+            for name, pat in patterns:
                 m = re.search(pat, html)
                 if m:
+                    logging.info(f"[DEBUG LOT_ID] #{order_id}: НАЙДЕН {m.group(1)} по паттерну '{name}'")
                     return m.group(1)
 
             soup = BeautifulSoup(html, "html.parser")
+            offer_links = []
             for a in soup.select("a[href]"):
                 href = a.get("href") or ""
-                if "offer" in href and "id=" in href:
-                    m = re.search(r"id=(\d+)", href)
-                    if m:
-                        return m.group(1)
+                if "offer" in href or "lot" in href:
+                    offer_links.append(href)
+                    if "id=" in href:
+                        m = re.search(r"id=(\d+)", href)
+                        if m:
+                            logging.info(f"[DEBUG LOT_ID] #{order_id}: НАЙДЕН {m.group(1)} в ссылке {href}")
+                            return m.group(1)
+
+            # Если не нашли — печатаем диагностику в консоль Railway
+            logging.warning(
+                f"[DEBUG LOT_ID] #{order_id}: НЕ НАЙДЕН на {url} "
+                f"(status={r.status_code}, len={len(html)}, final_url={r.url})"
+            )
+            if offer_links:
+                logging.warning(f"[DEBUG LOT_ID] #{order_id}: ссылки со словами offer/lot: {offer_links[:10]}")
+            else:
+                logging.warning(f"[DEBUG LOT_ID] #{order_id}: на странице заказа вообще нет ссылок со словами offer/lot.")
+
+            # Проверяем, не редиректнуло ли на логин / капчу
+            title_el = soup.find("title")
+            page_title = title_el.get_text(strip=True) if title_el else "без title"
+            logging.warning(f"[DEBUG LOT_ID] #{order_id}: <title> = '{page_title}'")
+
         except Exception as e:
-            logging.error(f"Ошибка получения lot_id со страницы {url}: {e}")
+            logging.error(f"[DEBUG LOT_ID] #{order_id}: ошибка запроса {url}: {e}")
         return None
 
     def find_chat_id_by_buyer(self, buyer_name: str) -> int | None:
@@ -415,22 +444,39 @@ def normalize_text(s: str) -> str:
 
 
 def match_lot(lot_id: str | None, desc: str) -> tuple[str | None, str]:
-    """Возвращает (matched_lot_id, причина совпадения)."""
+    """
+    Возвращает (matched_lot_id, причина совпадения).
+    Сначала проверяет точный lot_id, затем — вхождение названия,
+    затем — совпадение по всем словам из title (даже если порядок слов другой).
+    """
     lots = smm_cfg.get("lots") or {}
     if lot_id and lot_id in lots:
         return lot_id, "по lot_id"
 
     desc_low = (desc or "").lower()
     desc_norm = normalize_text(desc)
+    desc_words = set(desc_norm.split())
 
     for lid, info in lots.items():
         if lid in desc_low:
             return lid, "lot_id в описании"
+
         title = (info.get("title") or "").strip()
         title_norm = normalize_text(title)
-        if title_norm and len(title_norm) >= 4:
-            if title_norm in desc_norm:
-                return lid, f"по названию ({title})"
+        if not title_norm:
+            continue
+
+        # 1) Точное вхождение нормализованной строки
+        if len(title_norm) >= 4 and title_norm in desc_norm:
+            return lid, f"по названию ({title})"
+
+        # 2) Нечёткое совпадение по словам (если >= 70% слов из title есть в desc)
+        title_words = [w for w in title_norm.split() if len(w) >= 2 or w.isdigit()]
+        if title_words:
+            matched = sum(1 for w in title_words if w in desc_words)
+            if matched / len(title_words) >= 0.7:
+                return lid, f"по словам ({matched}/{len(title_words)}: {title})"
+
     return None, ""
 
 
@@ -569,7 +615,7 @@ def check_new_paid_orders(loop: asyncio.AbstractEventLoop):
         if oid in processed_orders:
             continue
 
-        lot_id = fp.get_order_lot_id(o["href"])
+        lot_id = fp.get_order_lot_id(o["href"], order_id=oid)
         matched_lot_id, reason = match_lot(lot_id, o["desc"])
         logging.info(f"Проверяю заказ #{oid} от {o['buyer']} | lot_id={lot_id} | match={matched_lot_id} ({reason})")
 
@@ -639,12 +685,19 @@ def build_debug_report() -> str:
     if not orders:
         return "⚠️ На странице /orders/trade вообще не найдено заказов."
 
+    lots = smm_cfg.get("lots") or {}
     lines = [
         "🧪 <b>Тест / Отладка последних заказов (/orders/trade):</b>",
-        f"💾 Конфиг: <code>{CONFIG_PATH}</code>\n",
+        f"💾 Конфиг: <code>{CONFIG_PATH}</code> (лотов: <b>{len(lots)}</b>)\n",
     ]
+    if lots:
+        lines.append("<b>Твои лоты в конфиге:</b>")
+        for lid, info in lots.items():
+            lines.append(f"  • <code>{lid}</code> — <i>{info.get('title')}</i>")
+        lines.append("")
+
     for o in orders:
-        lot_id = fp.get_order_lot_id(o["href"])
+        lot_id = fp.get_order_lot_id(o["href"], order_id=o["order_id"])
         matched_lot_id, reason = match_lot(lot_id, o["desc"])
         if matched_lot_id:
             match_mark = f"✅ СОВПАЛ ({reason}, лот {matched_lot_id})"
@@ -883,7 +936,7 @@ async def cmd_smm_lot_add(message: Message):
     if len(parts) < 4 or not parts[1].isdigit() or not parts[2].isdigit() or not parts[3].isdigit():
         await message.reply(
             "Использование:\n<code>/smm_lot_add LOT_ID SERVICE_ID QTY Название</code>\n"
-            "Пример: <code>/smm_lot_add 87038503 5527 100 ТГ сабы</code>",
+            "Пример: <code>/smm_lot_add 87038503 5527 100 100 ПОДПИСЧИКОВ НА 1 ДЕНЬ</code>",
             parse_mode="HTML",
         )
         return
