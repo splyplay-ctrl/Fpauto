@@ -21,6 +21,10 @@ from aiogram.types import (
 )
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+from telethon import TelegramClient
+from telethon.errors import SessionPasswordNeededError
+
+from auto_ref import get_session_path, run_auto_ref
 
 load_dotenv()
 logging.basicConfig(
@@ -78,14 +82,14 @@ DEFAULT_USER_SMM = {
     "lots": {},
 }
 
-# ---------- Мультиюзерное хранилище ----------
-# users_db[str(uid)] = {
-#   "golden_key": "...",
-#   "smm_cfg": {...},
-#   "processed_orders": [...],
-#   "processed_links": [...],
-#   "active_orders": {str(chat_id): {...}},
-# }
+DEFAULT_USER_REF = {
+    "api_id": 0,
+    "api_hash": "",
+    "phone": "",
+    "phone_code_hash": "",
+}
+
+
 def load_users_db() -> dict:
     if USERS_PATH.exists():
         try:
@@ -113,7 +117,9 @@ users_db: dict = load_users_db()
 fp_clients: dict[int, "DirectFunPay"] = {}
 awaiting_golden_key: set[int] = set()
 awaiting_smm_key: set[int] = set()
+ref_login_state: dict[int, str] = {}  # uid -> api_id | api_hash | phone | code | password | link
 pending_link_chats: dict[int, dict[int, dict]] = {}  # uid -> {chat_id: ctx}
+login_clients: dict[int, TelegramClient] = {}
 
 
 def get_user_record(uid: int) -> dict:
@@ -122,6 +128,7 @@ def get_user_record(uid: int) -> dict:
         users_db[key] = {
             "golden_key": "",
             "smm_cfg": json.loads(json.dumps(DEFAULT_USER_SMM)),
+            "ref_cfg": json.loads(json.dumps(DEFAULT_USER_REF)),
             "processed_orders": [],
             "processed_links": [],
             "active_orders": {},
@@ -132,6 +139,11 @@ def get_user_record(uid: int) -> dict:
     else:
         for k, v in DEFAULT_USER_SMM.items():
             rec["smm_cfg"].setdefault(k, json.loads(json.dumps(v)))
+    if "ref_cfg" not in rec or not isinstance(rec["ref_cfg"], dict):
+        rec["ref_cfg"] = json.loads(json.dumps(DEFAULT_USER_REF))
+    else:
+        for k, v in DEFAULT_USER_REF.items():
+            rec["ref_cfg"].setdefault(k, v)
     rec.setdefault("smm_api_key", "")
     rec.setdefault("processed_orders", [])
     rec.setdefault("processed_links", [])
@@ -140,7 +152,6 @@ def get_user_record(uid: int) -> dict:
 
 
 def get_user_smm_key(uid: int) -> str:
-    """Для ADMIN_ID берём ключ из Variables, для остальных — из users_data.json."""
     if uid == ADMIN_ID and TWIBOOST_API_KEY:
         return TWIBOOST_API_KEY
     rec = get_user_record(uid)
@@ -257,9 +268,6 @@ class DirectFunPay:
                         vt = v.get_text(" ", strip=True)
                         if vt and len(vt) >= 3 and vt not in titles:
                             titles.insert(0, vt)
-                logging.info(f"[LOT_TITLES] {lid} → {titles[:3]}")
-            else:
-                logging.warning(f"[LOT_TITLES] {lid}: статус {r.status_code} на {url}")
         except Exception as e:
             logging.error(f"[LOT_TITLES] {lid}: ошибка {e}")
 
@@ -489,19 +497,15 @@ def match_lot(uid: int, fp: DirectFunPay, lot_id: str | None, desc: str) -> tupl
             title_norm = normalize_text(title)
             if not title_norm:
                 continue
-
             if len(title_norm) >= 3 and desc_norm.startswith(title_norm):
                 return lid, f"{src_label} (начало: {title[:35]})"
-
             if len(title_norm) >= 4 and title_norm in desc_norm:
                 return lid, f"{src_label} ({title[:35]})"
-
             title_words = [w for w in title_norm.split() if len(w) >= 2 or w.isdigit()]
             if title_words:
                 matched = sum(1 for w in title_words if w in desc_words)
                 if matched / len(title_words) >= 0.7:
                     return lid, f"{src_label} (слова {matched}/{len(title_words)})"
-
     return None, ""
 
 
@@ -517,6 +521,7 @@ def get_main_keyboard(uid: int) -> InlineKeyboardMarkup:
             )
         ])
     rows.append([InlineKeyboardButton(text="📈 Auto SMM", callback_data="smm_menu")])
+    rows.append([InlineKeyboardButton(text="🔗 Auto Ref", callback_data="ref_menu")])
     rows.append([InlineKeyboardButton(text="💰 Проверить баланс", callback_data="check_balance")])
     rows.append([InlineKeyboardButton(text="📡 Статус FunPay", callback_data="check_status")])
     rows.append([InlineKeyboardButton(text="🔑 Сменить GOLDEN_KEY", callback_data="change_key")])
@@ -535,6 +540,30 @@ def get_smm_keyboard(uid: int) -> InlineKeyboardMarkup:
     ])
 
 
+def get_ref_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔐 Войти (api_id / api_hash)", callback_data="ref_login_start")],
+        [InlineKeyboardButton(text="🚀 Запустить по реф-ссылке", callback_data="ref_run_prompt")],
+        [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back_main")],
+    ])
+
+
+def format_ref_text(uid: int) -> str:
+    rec = get_user_record(uid)
+    ref = rec["ref_cfg"]
+    sess_file = pathlib.Path(get_session_path(uid) + ".session")
+    sess_ok = "✅ есть" if sess_file.exists() else "❌ нет"
+    api_ok = "✅ заданы" if (ref.get("api_id") and ref.get("api_hash")) else "❌ не заданы"
+    return (
+        "🔗 <b>Auto Ref (юзербот-подписки)</b>\n\n"
+        f"• API ID / Hash: {api_ok}\n"
+        f"• Сессия: {sess_ok} (<code>{sess_file}</code>)\n\n"
+        "Автоматически открывает реф-ссылку, подписывается на каналы/инвайты, "
+        "запускает ботов из кнопок и нажимает «Проверить».\n"
+        "Команда: <code>/ref_run https://t.me/bot?start=code</code>"
+    )
+
+
 def format_smm_text(uid: int) -> str:
     rec = get_user_record(uid)
     cfg = rec["smm_cfg"]
@@ -551,13 +580,11 @@ def format_smm_text(uid: int) -> str:
     active_cnt = len(rec.get("active_orders") or {})
 
     if lots:
-        lots_lines = []
-        for lid, info in lots.items():
-            title = info.get("title") or "Без названия"
-            lots_lines.append(
-                f"• Лот <code>{lid}</code> ({title}) → "
-                f"service <code>{info['service_id']}</code> | qty <code>{info['quantity']}</code>"
-            )
+        lots_lines = [
+            f"• Лот <code>{lid}</code> ({info.get('title') or 'Без названия'}) → "
+            f"service <code>{info['service_id']}</code> | qty <code>{info['quantity']}</code>"
+            for lid, info in lots.items()
+        ]
         lots_block = "\n".join(lots_lines)
     else:
         lots_block = "<i>Пока не добавлен ни один лот.</i>"
@@ -571,14 +598,13 @@ def format_smm_text(uid: int) -> str:
         f"<b>Привязанные лоты:</b>\n{lots_block}\n\n"
         f"<b>Команды управления:</b>\n"
         f"• <code>/smm_lot_add LOT_ID SERVICE_ID QTY Название</code>\n"
-        f"• <code>/smm_lot_del LOT_ID</code> — удалить лот\n"
-        f"• <code>/smm_debug</code> — тест заказов\n"
-        f"• <code>/set_key</code> — сменить GOLDEN_KEY\n"
-        f"• <code>/del_key</code> — удалить GOLDEN_KEY"
+        f"• <code>/smm_lot_del LOT_ID</code>\n"
+        f"• <code>/smm_debug</code>\n"
+        f"• <code>/ref_run URL</code>"
     )
 
 
-# ---------- Логика Auto SMM для конкретного пользователя ----------
+# ---------- Логика Auto SMM ----------
 STATUS_RU = {
     "pending": "В очереди",
     "in progress": "В процессе",
@@ -753,8 +779,7 @@ def check_active_orders(uid: int, fp: DirectFunPay, loop: asyncio.AbstractEventL
                     uid,
                     f"✅ <b>Заказ #{ao['order_id']} выполнен!</b>\n"
                     f"👤 Покупатель: <b>{ao.get('buyer')}</b> (<code>{chat_id}</code>)\n"
-                    f"🆔 Заявка: <code>{ao['api_order_id']}</code> | Статус: <b>{STATUS_RU.get(raw_status, raw_status)}</b>\n"
-                    f"📩 Покупателю отправлена просьба подтвердить заказ и оставить отзыв.",
+                    f"🆔 Заявка: <code>{ao['api_order_id']}</code>",
                     parse_mode="HTML",
                 ),
                 loop,
@@ -772,16 +797,6 @@ def check_active_orders(uid: int, fp: DirectFunPay, loop: asyncio.AbstractEventL
 
             rec["active_orders"].pop(chat_key, None)
             changed = True
-            asyncio.run_coroutine_threadsafe(
-                bot.send_message(
-                    uid,
-                    f"❌ <b>Заказ #{ao['order_id']} отменён/ошибка!</b>\n"
-                    f"👤 Покупатель: <b>{ao.get('buyer')}</b> (<code>{chat_id}</code>)\n"
-                    f"🆔 Заявка: <code>{ao['api_order_id']}</code> | Статус: <b>{STATUS_RU.get(raw_status, raw_status)}</b>",
-                    parse_mode="HTML",
-                ),
-                loop,
-            )
 
     if changed:
         save_users_db()
@@ -807,14 +822,11 @@ def check_new_paid_orders(uid: int, fp: DirectFunPay, loop: asyncio.AbstractEven
             continue
 
         matched_lot_id, reason = match_lot(uid, fp, None, o["desc"])
-        logging.info(f"[{uid}] Проверяю заказ #{oid} от {o['buyer']} | match={matched_lot_id} ({reason})")
-
         if not matched_lot_id:
             continue
 
         chat_id = fp.find_chat_id_by_buyer(o["buyer"])
         if not chat_id:
-            logging.warning(f"[{uid}] Не найден chat_id для покупателя {o['buyer']} (заказ #{oid})")
             continue
 
         lot_info = lots[matched_lot_id]
@@ -829,7 +841,6 @@ def check_new_paid_orders(uid: int, fp: DirectFunPay, loop: asyncio.AbstractEven
             "buyer": o["buyer"],
         }
 
-        # Всегда просим ссылку заново для каждого нового заказа
         ask_text = (
             cfg["ask_link_template"]
             .replace("[namebuy]", o["buyer"] or "друг")
@@ -837,18 +848,6 @@ def check_new_paid_orders(uid: int, fp: DirectFunPay, loop: asyncio.AbstractEven
         )
         try:
             fp.send_message(chat_id, ask_text)
-            logging.info(f"[{uid}] Запрос ссылки отправлен в чат {chat_id} по заказу #{oid}")
-            asyncio.run_coroutine_threadsafe(
-                bot.send_message(
-                    uid,
-                    f"🛒 <b>Заказ по лоту {matched_lot_id}!</b> ({reason})\n"
-                    f"🆔 Заказ: <code>#{oid}</code>\n"
-                    f"👤 Покупатель: <b>{o['buyer']}</b> (<code>{chat_id}</code>)\n"
-                    f"📩 Бот попросил у покупателя ссылку в чате.",
-                    parse_mode="HTML",
-                ),
-                loop,
-            )
         except Exception as e:
             logging.error(f"[{uid}] Ошибка отправки запроса ссылки: {e}")
 
@@ -865,8 +864,7 @@ def build_debug_report(uid: int) -> str:
     ]
 
     if not lots:
-        lines.append("⚠️ <b>У тебя ещё не добавлен ни один лот!</b>")
-        lines.append("Добавь лот: <code>/smm_lot_add LOT_ID SERVICE_ID QTY Название</code>\n")
+        lines.append("⚠️ <b>У тебя ещё не добавлен ни один лот!</b>\n")
     else:
         lines.append("<b>1) Проверка лотов на FunPay (/lots/offer?id=...):</b>")
         for lid, info in lots.items():
@@ -878,10 +876,7 @@ def build_debug_report(uid: int) -> str:
                     f"     • В боте: <i>{info.get('title')}</i> (service <code>{info['service_id']}</code>, qty <code>{info['quantity']}</code>)"
                 )
             else:
-                lines.append(
-                    f"  ❌ Лот <code>{lid}</code> НЕ НАЙДЕН на FunPay (проверь ID лота)\n"
-                    f"     • В боте: <i>{info.get('title')}</i>"
-                )
+                lines.append(f"  ❌ Лот <code>{lid}</code> НЕ НАЙДЕН на FunPay")
         lines.append("")
 
     lines.append("<b>2) Последние заказы (/orders/trade):</b>")
@@ -897,23 +892,15 @@ def build_debug_report(uid: int) -> str:
 
     for o in orders:
         matched_lot_id, reason = match_lot(uid, fp, None, o["desc"])
-        if matched_lot_id:
-            match_mark = f"✅ СОВПАЛ ({reason})"
-            display_lot_id = matched_lot_id
-        else:
-            match_mark = "❌ не в списке"
-            display_lot_id = "—"
-
+        match_mark = f"✅ СОВПАЛ ({reason})" if matched_lot_id else "❌ не в списке"
         lines.append(
             f"• Заказ <code>#{o['order_id']}</code> | <b>{o['status']}</b>\n"
-            f"  👤 Покупатель: <code>{o['buyer']}</code>\n"
-            f"  🆔 lot_id: <code>{display_lot_id}</code> → {match_mark}\n"
-            f"  📝 Описание: <i>{o['desc'][:80]}</i>\n"
+            f"  🆔 lot_id: <code>{matched_lot_id or '—'}</code> → {match_mark}\n"
         )
     return "\n".join(lines)
 
 
-# ---------- Фоновый опрос всех пользователей ----------
+# ---------- Фоновый опрос ----------
 def chat_watcher(loop: asyncio.AbstractEventLoop):
     last_seen: dict[tuple[int, int], str] = {}
     tick = 0
@@ -930,7 +917,6 @@ def chat_watcher(loop: asyncio.AbstractEventLoop):
                 try:
                     if not fp.csrf_token:
                         fp.refresh_profile()
-                        logging.info(f"[{uid}] Подключён к FunPay: {fp.username} ({fp.balance})")
 
                     chats = fp.get_chats(limit=15)
                     for c in chats:
@@ -944,17 +930,8 @@ def chat_watcher(loop: asyncio.AbstractEventLoop):
                                 f"🆔 ChatID: <code>{cid}</code>\n\n"
                                 f"{preview}"
                             )
-                            kb = None
-                            if WEBAPP_URL:
-                                sep = "&" if "?" in WEBAPP_URL else "?"
-                                kb = InlineKeyboardMarkup(inline_keyboard=[[
-                                    InlineKeyboardButton(
-                                        text="📱 Открыть в Mini App",
-                                        web_app=WebAppInfo(url=f"{WEBAPP_URL}{sep}uid={uid}"),
-                                    )
-                                ]])
                             asyncio.run_coroutine_threadsafe(
-                                bot.send_message(uid, text_to_tg, reply_markup=kb, parse_mode="HTML"),
+                                bot.send_message(uid, text_to_tg, parse_mode="HTML"),
                                 loop,
                             )
                             if not handle_chat_command(uid, fp, cid, preview):
@@ -964,7 +941,7 @@ def chat_watcher(loop: asyncio.AbstractEventLoop):
                     if tick % 2 == 0:
                         check_new_paid_orders(uid, fp, loop)
 
-                    if tick % 6 == 0:
+                    if tick % 2 == 0:
                         check_active_orders(uid, fp, loop)
                 except Exception as ue:
                     logging.error(f"[{uid}] Ошибка опроса аккаунта: {ue}")
@@ -979,9 +956,7 @@ def chat_watcher(loop: asyncio.AbstractEventLoop):
 # ---------- Веб-сервер для Mini App ----------
 def _resolve_api_uid(request: web.Request) -> int:
     q = request.query.get("uid") or ""
-    if q.isdigit():
-        return int(q)
-    return ADMIN_ID
+    return int(q) if q.isdigit() else ADMIN_ID
 
 
 async def handle_index(request: web.Request):
@@ -993,70 +968,49 @@ async def handle_health(request: web.Request):
 
 
 async def api_chats(request: web.Request):
-    uid = _resolve_api_uid(request)
-    fp = get_user_fp(uid)
+    fp = get_user_fp(_resolve_api_uid(request))
     if not fp:
         return web.json_response({"ok": False, "error": "GOLDEN_KEY не задан"})
-    try:
-        chats = await asyncio.to_thread(fp.get_chats)
-        return web.json_response({"ok": True, "chats": chats})
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)})
+    return web.json_response({"ok": True, "chats": await asyncio.to_thread(fp.get_chats)})
 
 
 async def api_chat_history(request: web.Request):
-    uid = _resolve_api_uid(request)
-    fp = get_user_fp(uid)
+    fp = get_user_fp(_resolve_api_uid(request))
     if not fp:
         return web.json_response({"ok": False, "error": "GOLDEN_KEY не задан"})
-    chat_id = int(request.match_info["chat_id"])
-    try:
-        data = await asyncio.to_thread(fp.get_chat_messages, chat_id)
-        return web.json_response({"ok": True, **data})
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)})
+    data = await asyncio.to_thread(fp.get_chat_messages, int(request.match_info["chat_id"]))
+    return web.json_response({"ok": True, **data})
 
 
 async def api_send_message(request: web.Request):
-    uid = _resolve_api_uid(request)
-    fp = get_user_fp(uid)
+    fp = get_user_fp(_resolve_api_uid(request))
     if not fp:
         return web.json_response({"ok": False, "error": "GOLDEN_KEY не задан"})
-    chat_id = int(request.match_info["chat_id"])
-    try:
-        body = await request.json()
-        text = (body.get("text") or "").strip()
-        if not text:
-            return web.json_response({"ok": False, "error": "Пустое сообщение"})
-        await asyncio.to_thread(fp.send_message, chat_id, text)
-        return web.json_response({"ok": True})
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)})
+    body = await request.json()
+    text = (body.get("text") or "").strip()
+    if not text:
+        return web.json_response({"ok": False, "error": "Пустое сообщение"})
+    await asyncio.to_thread(fp.send_message, int(request.match_info["chat_id"]), text)
+    return web.json_response({"ok": True})
 
 
 async def api_send_image(request: web.Request):
-    uid = _resolve_api_uid(request)
-    fp = get_user_fp(uid)
+    fp = get_user_fp(_resolve_api_uid(request))
     if not fp:
         return web.json_response({"ok": False, "error": "GOLDEN_KEY не задан"})
-    chat_id = int(request.match_info["chat_id"])
-    try:
-        reader = await request.multipart()
-        field = await reader.next()
-        if not field or field.name != "image":
-            return web.json_response({"ok": False, "error": "Файл не найден"})
-
-        filename = field.filename or "photo.jpg"
-        content_type = field.headers.get("Content-Type", "image/jpeg")
-        image_bytes = bytes(await field.read())
-
-        if not image_bytes:
-            return web.json_response({"ok": False, "error": "Пустой файл"})
-
-        await asyncio.to_thread(fp.upload_and_send_image, chat_id, image_bytes, filename, content_type)
-        return web.json_response({"ok": True})
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)})
+    reader = await request.multipart()
+    field = await reader.next()
+    if not field or field.name != "image":
+        return web.json_response({"ok": False, "error": "Файл не найден"})
+    image_bytes = bytes(await field.read())
+    await asyncio.to_thread(
+        fp.upload_and_send_image,
+        int(request.match_info["chat_id"]),
+        image_bytes,
+        field.filename or "photo.jpg",
+        field.headers.get("Content-Type", "image/jpeg"),
+    )
+    return web.json_response({"ok": True})
 
 
 # ---------- Хендлеры Telegram-бота ----------
@@ -1067,16 +1021,12 @@ async def cmd_start(message: Message):
     if not (rec.get("golden_key") or "").strip():
         awaiting_golden_key.add(uid)
         await message.answer(
-            "🔑 <b>Привет! Для начала работы пришли свой <code>GOLDEN_KEY</code> от FunPay.</b>\n\n"
-            "• Ключ сохраняется на сервере отдельно только для твоего Telegram-аккаунта.\n"
-            "• После сохранения я сразу удалю твоё сообщение с ключом из чата.",
+            "🔑 <b>Привет! Пришли свой <code>GOLDEN_KEY</code> от FunPay.</b>",
             parse_mode="HTML",
         )
         return
-
-    awaiting_golden_key.discard(uid)
     await message.answer(
-        "🤖 <b>Помощник FunPay готов к работе!</b>\nВыбери действие:",
+        "🤖 <b>Помощник FunPay готов к работе!</b>",
         reply_markup=get_main_keyboard(uid),
         parse_mode="HTML",
     )
@@ -1084,13 +1034,8 @@ async def cmd_start(message: Message):
 
 @dp.message(Command("set_key"))
 async def cmd_set_key(message: Message):
-    uid = message.from_user.id
-    awaiting_golden_key.add(uid)
-    await message.answer(
-        "🔑 Пришли новый <b>GOLDEN_KEY</b> от своего аккаунта FunPay.\n"
-        "После проверки сообщение с ключом будет удалено.",
-        parse_mode="HTML",
-    )
+    awaiting_golden_key.add(message.from_user.id)
+    await message.answer("🔑 Пришли новый <b>GOLDEN_KEY</b>.", parse_mode="HTML")
 
 
 @dp.message(Command("del_key"))
@@ -1100,34 +1045,23 @@ async def cmd_del_key(message: Message):
     rec["golden_key"] = ""
     rec["smm_cfg"]["enabled"] = False
     fp_clients.pop(uid, None)
-    awaiting_golden_key.discard(uid)
     save_users_db()
-    await message.answer(
-        "🗑 Твой <b>GOLDEN_KEY</b> удалён из хранилища, мониторинг остановлен.\n"
-        "Чтобы снова подключить аккаунт, нажми /start или /set_key.",
-        parse_mode="HTML",
-    )
+    await message.answer("🗑 GOLDEN_KEY удалён.")
 
 
 @dp.callback_query(F.data == "change_key")
 async def cb_change_key(callback: CallbackQuery):
-    uid = callback.from_user.id
     await callback.answer()
-    awaiting_golden_key.add(uid)
-    await callback.message.answer(
-        "🔑 Пришли новый <b>GOLDEN_KEY</b> от своего аккаунта FunPay.\n"
-        "После проверки сообщение с ключом будет удалено.",
-        parse_mode="HTML",
-    )
+    awaiting_golden_key.add(callback.from_user.id)
+    await callback.message.answer("🔑 Пришли новый <b>GOLDEN_KEY</b>.", parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "back_main")
 async def cb_back_main(callback: CallbackQuery):
-    uid = callback.from_user.id
     await callback.answer()
     await callback.message.edit_text(
-        "🤖 <b>Помощник FunPay готов к работе!</b>\nВыбери действие:",
-        reply_markup=get_main_keyboard(uid),
+        "🤖 <b>Помощник FunPay готов к работе!</b>",
+        reply_markup=get_main_keyboard(callback.from_user.id),
         parse_mode="HTML",
     )
 
@@ -1138,18 +1072,9 @@ async def cb_smm_menu(callback: CallbackQuery):
     await callback.answer()
     if not get_user_smm_key(uid):
         awaiting_smm_key.add(uid)
-        await callback.message.answer(
-            "🔑 <b>Для работы Auto SMM пришли свой личный API-ключ от сервиса.</b>\n\n"
-            "• Ключ сохраняется отдельно только для твоего аккаунта.\n"
-            "• После проверки я сразу удалю твоё сообщение с ключом.",
-            parse_mode="HTML",
-        )
+        await callback.message.answer("🔑 Пришли свой личный API-ключ от сервиса.")
         return
-    await callback.message.edit_text(
-        format_smm_text(uid),
-        reply_markup=get_smm_keyboard(uid),
-        parse_mode="HTML",
-    )
+    await callback.message.edit_text(format_smm_text(uid), reply_markup=get_smm_keyboard(uid), parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "smm_toggle")
@@ -1159,36 +1084,22 @@ async def cb_smm_toggle(callback: CallbackQuery):
     if not fp:
         await callback.answer("Сначала привяжи GOLDEN_KEY!", show_alert=True)
         return
-
     cfg = get_user_record(uid)["smm_cfg"]
     cfg["enabled"] = not cfg["enabled"]
     save_users_db()
-    if cfg["enabled"]:
-        await callback.answer("Auto SMM включён! Проверяю текущие заказы...")
-        loop = asyncio.get_running_loop()
-        threading.Thread(target=check_new_paid_orders, args=(uid, fp, loop), daemon=True).start()
-    else:
-        await callback.answer("Auto SMM выключен")
-    await callback.message.edit_text(
-        format_smm_text(uid),
-        reply_markup=get_smm_keyboard(uid),
-        parse_mode="HTML",
-    )
+    await callback.message.edit_text(format_smm_text(uid), reply_markup=get_smm_keyboard(uid), parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "smm_debug")
 async def cb_smm_debug(callback: CallbackQuery):
-    uid = callback.from_user.id
-    await callback.answer("Собираю отчёт по заказам...")
-    report = await asyncio.to_thread(build_debug_report, uid)
+    await callback.answer("Проверяю...")
+    report = await asyncio.to_thread(build_debug_report, callback.from_user.id)
     await callback.message.answer(report, parse_mode="HTML")
 
 
 @dp.message(Command("smm_debug"))
 async def cmd_smm_debug(message: Message):
-    uid = message.from_user.id
-    await message.reply("⏳ Проверяю заказы на FunPay...")
-    report = await asyncio.to_thread(build_debug_report, uid)
+    report = await asyncio.to_thread(build_debug_report, message.from_user.id)
     await message.reply(report, parse_mode="HTML")
 
 
@@ -1196,143 +1107,146 @@ async def cmd_smm_debug(message: Message):
 async def cb_smm_scan_now(callback: CallbackQuery):
     uid = callback.from_user.id
     fp = get_user_fp(uid)
-    cfg = get_user_record(uid)["smm_cfg"]
     if not fp:
         await callback.answer("Сначала привяжи GOLDEN_KEY!", show_alert=True)
         return
-    if not cfg["enabled"]:
-        await callback.answer("Сначала включи Auto SMM!", show_alert=True)
-        return
-    await callback.answer("Проверяю оплаченные заказы...")
+    await callback.answer("Проверяю...")
     loop = asyncio.get_running_loop()
     threading.Thread(target=check_new_paid_orders, args=(uid, fp, loop), daemon=True).start()
 
 
 @dp.callback_query(F.data == "smm_balance")
 async def cb_smm_balance(callback: CallbackQuery):
-    uid = callback.from_user.id
-    user_smm = get_user_smm(uid)
+    user_smm = get_user_smm(callback.from_user.id)
     if not user_smm:
-        await callback.answer("Сначала задай свой API-ключ!", show_alert=True)
+        await callback.answer("Сначала задай API-ключ!", show_alert=True)
         return
-    await callback.answer("Проверяю баланс...")
-    try:
-        res = await asyncio.to_thread(user_smm.get_balance)
-        bal = res.get("balance", "?")
-        cur = res.get("currency", "")
-        await callback.message.answer(f"💰 <b>Баланс сервиса:</b> {bal} {cur}", parse_mode="HTML")
-    except Exception as e:
-        await callback.message.answer(f"❌ Ошибка проверки баланса: <code>{e}</code>", parse_mode="HTML")
+    res = await asyncio.to_thread(user_smm.get_balance)
+    await callback.message.answer(f"💰 <b>Баланс сервиса:</b> {res.get('balance', '?')}", parse_mode="HTML")
 
 
 @dp.message(Command("smm_lot_add"))
 async def cmd_smm_lot_add(message: Message):
-    uid = message.from_user.id
     parts = (message.text or "").split(maxsplit=4)
     if len(parts) < 4 or not parts[1].isdigit() or not parts[2].isdigit() or not parts[3].isdigit():
-        await message.reply(
-            "Использование:\n<code>/smm_lot_add LOT_ID SERVICE_ID QTY Название</code>\n"
-            "Пример: <code>/smm_lot_add 87038503 5527 100 100 ПОДПИСЧИКОВ НА 1 ДЕНЬ</code>",
-            parse_mode="HTML",
-        )
+        await message.reply("Формат: <code>/smm_lot_add LOT_ID SERVICE_ID QTY Название</code>", parse_mode="HTML")
         return
-    lot_id = parts[1]
-    service_id = int(parts[2])
-    qty = int(parts[3])
-    title = parts[4] if len(parts) >= 5 else f"Лот {lot_id}"
-
-    rec = get_user_record(uid)
-    rec["smm_cfg"].setdefault("lots", {})[lot_id] = {
-        "service_id": service_id,
-        "quantity": qty,
-        "title": title,
+    rec = get_user_record(message.from_user.id)
+    rec["smm_cfg"].setdefault("lots", {})[parts[1]] = {
+        "service_id": int(parts[2]),
+        "quantity": int(parts[3]),
+        "title": parts[4] if len(parts) >= 5 else f"Лот {parts[1]}",
     }
     save_users_db()
-    await message.reply(
-        f"✅ Лот <code>{lot_id}</code> ({title}) привязан лично к твоему аккаунту!\n"
-        f"🔧 service_id: <code>{service_id}</code> | qty: <code>{qty}</code>",
-        parse_mode="HTML",
-    )
+    await message.reply(f"✅ Лот <code>{parts[1]}</code> сохранён.", parse_mode="HTML")
 
 
 @dp.message(Command("smm_lot_del"))
 async def cmd_smm_lot_del(message: Message):
-    uid = message.from_user.id
     parts = (message.text or "").split()
     if len(parts) < 2:
-        await message.reply("Использование: <code>/smm_lot_del LOT_ID</code>", parse_mode="HTML")
         return
-    lot_id = parts[1]
-    lots = get_user_record(uid)["smm_cfg"].get("lots", {})
-    if lot_id in lots:
-        del lots[lot_id]
+    lots = get_user_record(message.from_user.id)["smm_cfg"].get("lots", {})
+    if parts[1] in lots:
+        del lots[parts[1]]
         save_users_db()
-        await message.reply(f"🗑 Лот <code>{lot_id}</code> удалён.", parse_mode="HTML")
-    else:
-        await message.reply(f"Лот <code>{lot_id}</code> не найден в списке.", parse_mode="HTML")
+        await message.reply(f"🗑 Лот <code>{parts[1]}</code> удалён.", parse_mode="HTML")
+
+
+# ---------- Auto Ref меню и команды ----------
+@dp.callback_query(F.data == "ref_menu")
+async def cb_ref_menu(callback: CallbackQuery):
+    uid = callback.from_user.id
+    await callback.answer()
+    await callback.message.edit_text(format_ref_text(uid), reply_markup=get_ref_keyboard(), parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "ref_login_start")
+async def cb_ref_login_start(callback: CallbackQuery):
+    uid = callback.from_user.id
+    await callback.answer()
+    ref_login_state[uid] = "api_id"
+    await callback.message.answer("1/4 Пришли свой <b>api_id</b> (с my.telegram.org).", parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "ref_run_prompt")
+async def cb_ref_run_prompt(callback: CallbackQuery):
+    uid = callback.from_user.id
+    await callback.answer()
+    ref_login_state[uid] = "link"
+    await callback.message.answer("🔗 Пришли реф-ссылку вида <code>https://t.me/bot?start=code</code>.", parse_mode="HTML")
+
+
+async def _execute_ref_run(uid: int, ref_link: str, reply_target: Message):
+    rec = get_user_record(uid)
+    ref = rec["ref_cfg"]
+    if not ref.get("api_id") or not ref.get("api_hash"):
+        await reply_target.answer("⚠️ Сначала войди в аккаунт через «🔗 Auto Ref → Войти».")
+        return
+
+    status = await reply_target.answer("⏳ Выполняю реф-задание и подписки...")
+    res = await run_auto_ref(
+        uid=uid,
+        api_id=int(ref["api_id"]),
+        api_hash=str(ref["api_hash"]),
+        ref_link=ref_link,
+    )
+    if not res.get("ok"):
+        await status.edit_text(f"❌ Ошибка: <code>{res.get('error')}</code>", parse_mode="HTML")
+        return
+
+    joined = ", ".join(res.get("joined") or []) or "—"
+    failed = ", ".join(res.get("failed") or []) or "—"
+    await status.edit_text(
+        f"✅ <b>Auto Ref завершён</b> (@{res.get('bot')})\n"
+        f"• Подписок/запусков: <b>{len(res.get('joined') or [])}</b> ({joined[:200]})\n"
+        f"• Ошибок: <b>{len(res.get('failed') or [])}</b> ({failed[:160]})\n"
+        f"• Нажатий «Проверить»: <b>{res.get('clicked_check', 0)}</b>\n"
+        f"• Ответ бота: <i>{(res.get('last_text') or '')[:200]}</i>",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("ref_run"))
+async def cmd_ref_run(message: Message):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        await message.reply("Формат: <code>/ref_run https://t.me/bot?start=code</code>", parse_mode="HTML")
+        return
+    await _execute_ref_run(message.from_user.id, parts[1].strip(), message)
 
 
 @dp.callback_query(F.data == "check_balance")
 async def cb_balance(callback: CallbackQuery):
-    uid = callback.from_user.id
-    fp = get_user_fp(uid)
+    fp = get_user_fp(callback.from_user.id)
     if not fp:
         await callback.answer("Сначала привяжи GOLDEN_KEY!", show_alert=True)
         return
-    await callback.answer("Обновляю баланс...")
-    try:
-        await asyncio.to_thread(fp.refresh_profile)
-        await callback.message.answer(
-            f"💰 <b>Баланс FunPay:</b> {fp.balance}\n👤 Аккаунт: <b>{fp.username}</b>",
-            reply_markup=get_main_keyboard(uid),
-            parse_mode="HTML",
-        )
-    except Exception as e:
-        await callback.message.answer(f"❌ Ошибка баланса: <code>{e}</code>", parse_mode="HTML")
+    await asyncio.to_thread(fp.refresh_profile)
+    await callback.message.answer(f"💰 <b>Баланс:</b> {fp.balance}", parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "check_status")
 async def cb_status(callback: CallbackQuery):
     uid = callback.from_user.id
     fp = get_user_fp(uid)
-    rec = get_user_record(uid)
-    await callback.answer()
-    if fp and fp.username:
-        text = (
-            f"✅ <b>Статус:</b> Подключён\n"
-            f"👤 Ник: <b>{fp.username}</b>\n"
-            f"💰 Баланс: <b>{fp.balance}</b>\n"
-            f"📈 Auto SMM: {'🟢 Вкл' if rec['smm_cfg']['enabled'] else '🔴 Выкл'} "
-            f"(лотов: {len(rec['smm_cfg'].get('lots', {}))})\n"
-            f"💾 Volume: <code>{USERS_PATH}</code>"
-        )
-    elif fp:
-        text = "⏳ Ключ сохранён, выполняется подключение к FunPay..."
-    else:
-        text = "❌ <b>Статус:</b> GOLDEN_KEY не привязан. Нажми /start или /set_key."
+    text = f"✅ Подключён: <b>{fp.username}</b> ({fp.balance})" if (fp and fp.username) else "❌ Не подключён"
     await callback.message.answer(text, reply_markup=get_main_keyboard(uid), parse_mode="HTML")
 
 
 @dp.message(F.reply_to_message)
 async def reply_to_funpay(message: Message):
-    uid = message.from_user.id
     match = re.search(r"ChatID:\s*(\d+)", message.reply_to_message.text or "")
     if not match:
         return
-    fp = get_user_fp(uid)
-    if not fp:
-        await message.reply("🔑 Сначала привяжи свой GOLDEN_KEY через /start.")
-        return
-    chat_id = int(match.group(1))
-    try:
-        await asyncio.to_thread(fp.send_message, chat_id, message.text)
-        await message.reply("✅ Отправлено на FunPay!")
-    except Exception as e:
-        await message.reply(f"❌ Ошибка отправки: {e}")
+    fp = get_user_fp(message.from_user.id)
+    if fp:
+        await asyncio.to_thread(fp.send_message, int(match.group(1)), message.text)
+        await message.reply("✅ Отправлено!")
 
 
 @dp.message(F.text)
-async def handle_golden_key_input(message: Message):
+async def handle_text_inputs(message: Message):
     uid = message.from_user.id
     text = (message.text or "").strip()
     if text.startswith("/"):
@@ -1340,81 +1254,113 @@ async def handle_golden_key_input(message: Message):
 
     rec = get_user_record(uid)
 
-    # Если бот ждёт личный API-ключ для Auto SMM
+    # Мастер входа в Auto Ref
+    stage = ref_login_state.get(uid)
+    if stage == "link":
+        ref_login_state.pop(uid, None)
+        await _execute_ref_run(uid, text, message)
+        return
+    if stage == "api_id":
+        if not text.isdigit():
+            await message.answer("⚠️ api_id должен быть числом.")
+            return
+        rec["ref_cfg"]["api_id"] = int(text)
+        save_users_db()
+        ref_login_state[uid] = "api_hash"
+        await message.answer("2/4 Пришли свой <b>api_hash</b>.", parse_mode="HTML")
+        return
+    if stage == "api_hash":
+        rec["ref_cfg"]["api_hash"] = text
+        save_users_db()
+        ref_login_state[uid] = "phone"
+        await message.answer("3/4 Пришли номер телефона в международном формате (например <code>+79990000000</code>).", parse_mode="HTML")
+        return
+    if stage == "phone":
+        rec["ref_cfg"]["phone"] = text
+        save_users_db()
+        client = TelegramClient(get_session_path(uid), int(rec["ref_cfg"]["api_id"]), str(rec["ref_cfg"]["api_hash"]))
+        await client.connect()
+        sent = await client.send_code_request(text)
+        rec["ref_cfg"]["phone_code_hash"] = sent.phone_code_hash
+        save_users_db()
+        login_clients[uid] = client
+        ref_login_state[uid] = "code"
+        await message.answer("4/4 Пришли код подтверждения из Telegram.")
+        return
+    if stage == "code":
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        client = login_clients.get(uid)
+        if not client:
+            ref_login_state.pop(uid, None)
+            await message.answer("⚠️ Сессия входа истекла, начни заново.")
+            return
+        try:
+            await client.sign_in(
+                phone=str(rec["ref_cfg"]["phone"]),
+                code=text.replace(" ", ""),
+                phone_code_hash=str(rec["ref_cfg"]["phone_code_hash"]),
+            )
+            await client.disconnect()
+            login_clients.pop(uid, None)
+            ref_login_state.pop(uid, None)
+            await message.answer("✅ Сессия Auto Ref авторизована и сохранена!", reply_markup=get_ref_keyboard())
+        except SessionPasswordNeededError:
+            ref_login_state[uid] = "password"
+            await message.answer("🔐 Включена 2FA. Пришли облачный пароль.")
+        return
+    if stage == "password":
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        client = login_clients.get(uid)
+        if not client:
+            ref_login_state.pop(uid, None)
+            return
+        await client.sign_in(password=text)
+        await client.disconnect()
+        login_clients.pop(uid, None)
+        ref_login_state.pop(uid, None)
+        await message.answer("✅ Сессия Auto Ref (2FA) авторизована!", reply_markup=get_ref_keyboard())
+        return
+
+    # Личный SMM API-ключ
     if uid in awaiting_smm_key:
         try:
             await message.delete()
         except Exception:
             pass
-
-        api_key = text.strip()
-        if len(api_key) < 10 or " " in api_key:
-            await message.answer("⚠️ Пришли валидный API-ключ одной строкой без пробелов.")
-            return
-
-        status_msg = await message.answer("⏳ Проверяю API-ключ...")
-        try:
-            test_api = TwiBoostAPI(api_key)
-            res = await asyncio.to_thread(test_api.get_balance)
-            bal = res.get("balance", "?")
-            cur = res.get("currency", "")
-        except Exception as e:
-            await status_msg.edit_text(
-                f"❌ Неверный API-ключ или ошибка сервиса:\n<code>{e}</code>\n\n"
-                "Попробуй прислать другой ключ.",
-                parse_mode="HTML",
-            )
-            return
-
-        rec["smm_api_key"] = api_key
+        test_api = TwiBoostAPI(text)
+        res = await asyncio.to_thread(test_api.get_balance)
+        rec["smm_api_key"] = text
         awaiting_smm_key.discard(uid)
         save_users_db()
-        await status_msg.edit_text(
-            f"✅ <b>API-ключ сохранён!</b>\n💰 Баланс: <b>{bal} {cur}</b>",
+        await message.answer(
+            f"✅ <b>API-ключ сохранён!</b> Баланс: <b>{res.get('balance', '?')}</b>",
             reply_markup=get_smm_keyboard(uid),
             parse_mode="HTML",
         )
         return
+
+    # GOLDEN_KEY
     if uid not in awaiting_golden_key and (rec.get("golden_key") or "").strip():
         return
-
-    # Удаляем сообщение с ключом из чата для безопасности
     try:
         await message.delete()
     except Exception:
         pass
-
     candidate_key = text.replace("golden_key=", "").strip()
-    if len(candidate_key) < 20 or " " in candidate_key:
-        await message.answer(
-            "⚠️ Похоже, это не валидный <code>GOLDEN_KEY</code>.\n"
-            "Пришли ключ одной строкой без пробелов.",
-            parse_mode="HTML",
-        )
-        return
-
-    status_msg = await message.answer("⏳ Проверяю GOLDEN_KEY на FunPay...")
-    try:
-        test_fp = DirectFunPay(candidate_key)
-        await asyncio.to_thread(test_fp.refresh_profile)
-    except Exception as e:
-        await status_msg.edit_text(
-            f"❌ Не удалось войти с этим GOLDEN_KEY:\n<code>{e}</code>\n\n"
-            "Попробуй прислать другой ключ.",
-            parse_mode="HTML",
-        )
-        return
-
+    test_fp = DirectFunPay(candidate_key)
+    await asyncio.to_thread(test_fp.refresh_profile)
     rec["golden_key"] = candidate_key
     fp_clients[uid] = test_fp
     awaiting_golden_key.discard(uid)
     save_users_db()
-
-    await status_msg.edit_text(
-        f"✅ <b>GOLDEN_KEY сохранён!</b>\n"
-        f"👤 Аккаунт: <b>{test_fp.username}</b>\n"
-        f"💰 Баланс: <b>{test_fp.balance}</b>\n\n"
-        f"Теперь бот работает именно с твоим аккаунтом FunPay.",
+    await message.answer(
+        f"✅ <b>GOLDEN_KEY сохранён!</b> Аккаунт: <b>{test_fp.username}</b>",
         reply_markup=get_main_keyboard(uid),
         parse_mode="HTML",
     )
@@ -1433,18 +1379,15 @@ async def main():
     await web_runner.setup()
     site = web.TCPSite(web_runner, "0.0.0.0", PORT)
     await site.start()
-    logging.info(f"Mini App сервер запущен на порту {PORT}")
 
     loop = asyncio.get_running_loop()
-    thread = threading.Thread(target=chat_watcher, args=(loop,), daemon=True)
-    thread.start()
+    threading.Thread(target=chat_watcher, args=(loop,), daemon=True).start()
 
     if WEBAPP_URL:
         await bot.set_chat_menu_button(
             menu_button=MenuButtonWebApp(text="Чаты", web_app=WebAppInfo(url=WEBAPP_URL))
         )
 
-    logging.info("Telegram-бот запущен (мультиюзерный режим, хранение GOLDEN_KEY в Volume)!")
     await dp.start_polling(bot)
 
 
