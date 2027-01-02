@@ -357,6 +357,8 @@ class DirectFunPay:
             )
             if offer_links:
                 logging.warning(f"[DEBUG LOT_ID] #{order_id}: ссылки со словами offer/lot: {offer_links[:10]}")
+                # На FunPay страница заказа часто содержит только раздел /lots/703/ без offer_id —
+                # это нормально, сработает матчинг по началу/полному названию лота.
             else:
                 logging.warning(f"[DEBUG LOT_ID] #{order_id}: на странице заказа вообще нет ссылок со словами offer/lot.")
 
@@ -446,12 +448,15 @@ def normalize_text(s: str) -> str:
 def match_lot(lot_id: str | None, desc: str) -> tuple[str | None, str]:
     """
     Возвращает (matched_lot_id, причина совпадения).
-    Сначала проверяет точный lot_id, затем — вхождение названия,
-    затем — совпадение по всем словам из title (даже если порядок слов другой).
+    Приоритет:
+    1) Точный lot_id (или id раздела, если он задан как ключ)
+    2) Полное совпадение / начало названия лота (без учёта эмодзи и регистра)
+    3) Вхождение названия в описание заказа
+    4) Совпадение >= 70% слов из названия
     """
     lots = smm_cfg.get("lots") or {}
     if lot_id and lot_id in lots:
-        return lot_id, "по lot_id"
+        return lot_id, "по ID"
 
     desc_low = (desc or "").lower()
     desc_norm = normalize_text(desc)
@@ -459,18 +464,22 @@ def match_lot(lot_id: str | None, desc: str) -> tuple[str | None, str]:
 
     for lid, info in lots.items():
         if lid in desc_low:
-            return lid, "lot_id в описании"
+            return lid, "ID в описании"
 
         title = (info.get("title") or "").strip()
         title_norm = normalize_text(title)
         if not title_norm:
             continue
 
-        # 1) Точное вхождение нормализованной строки
+        # 1) Описание начинается с твоего названия (начало лота)
+        if len(title_norm) >= 3 and desc_norm.startswith(title_norm):
+            return lid, f"по началу названия ({title})"
+
+        # 2) Точное вхождение нормализованного названия (полное или часть)
         if len(title_norm) >= 4 and title_norm in desc_norm:
             return lid, f"по названию ({title})"
 
-        # 2) Нечёткое совпадение по словам (если >= 70% слов из title есть в desc)
+        # 3) Нечёткое совпадение по словам (>= 70%)
         title_words = [w for w in title_norm.split() if len(w) >= 2 or w.isdigit()]
         if title_words:
             matched = sum(1 for w in title_words if w in desc_words)
