@@ -680,9 +680,8 @@ def check_new_paid_orders(loop: asyncio.AbstractEventLoop):
         if oid in processed_orders:
             continue
 
-        lot_id = fp.get_order_lot_id(o["href"], order_id=oid)
-        matched_lot_id, reason = match_lot(lot_id, o["desc"])
-        logging.info(f"Проверяю заказ #{oid} от {o['buyer']} | lot_id={lot_id} | match={matched_lot_id} ({reason})")
+        matched_lot_id, reason = match_lot(None, o["desc"])
+        logging.info(f"Проверяю заказ #{oid} от {o['buyer']} | match={matched_lot_id} ({reason})")
 
         if not matched_lot_id:
             continue
@@ -762,17 +761,18 @@ def build_debug_report() -> str:
         lines.append("")
 
     for o in orders:
-        lot_id = fp.get_order_lot_id(o["href"], order_id=o["order_id"])
-        matched_lot_id, reason = match_lot(lot_id, o["desc"])
+        matched_lot_id, reason = match_lot(None, o["desc"])
         if matched_lot_id:
-            match_mark = f"✅ СОВПАЛ ({reason}, лот {matched_lot_id})"
+            match_mark = f"✅ СОВПАЛ ({reason})"
+            display_lot_id = matched_lot_id
         else:
             match_mark = "❌ не в списке"
+            display_lot_id = "—"
 
         lines.append(
             f"• Заказ <code>#{o['order_id']}</code> | <b>{o['status']}</b>\n"
             f"  👤 Покупатель: <code>{o['buyer']}</code>\n"
-            f"  🆔 Найденный lot_id: <code>{lot_id or 'НЕ НАЙДЕН'}</code> → {match_mark}\n"
+            f"  🆔 lot_id: <code>{display_lot_id}</code> → {match_mark}\n"
             f"  📝 Описание: <i>{o['desc'][:80]}</i>\n"
         )
     return "\n".join(lines)
