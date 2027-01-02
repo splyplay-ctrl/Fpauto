@@ -61,12 +61,22 @@ DEFAULT_SMM_CONFIG = {
     "enabled": False,
     "ask_link_template": (
         "Привет, [namebuy]! Спасибо за оплату заказа #{order_id} 🙌\n"
-        "Пришли, пожалуйста, ссылку (http/https), куда нужно запустить накрутку."
+        "Пришли, пожалуйста, ссылку (http/https) для выполнения заказа."
     ),
     "started_template": (
-        "✅ Принял, [namebuy]! Запустил накрутку.\n"
-        "🆔 Номер заказа twiboost: #{twi_id}\n"
-        "🔢 Количество: {qty}"
+        "✅ Принял, [namebuy]! Заказ запущен в работу.\n"
+        "🆔 Номер заявки: #{twi_id}\n"
+        "🔢 Количество: {qty}\n"
+        "📊 Проверить статус: напиши !статус"
+    ),
+    "completed_template": (
+        "🎉 Заказ #{order_id} выполнен!\n"
+        "Пожалуйста, подтвердите выполнение заказа и оставьте отзыв — "
+        "если не сложно, упомяните, что всё прошло автоматически. Спасибо! 🙌"
+    ),
+    "failed_template": (
+        "⚠️ По заказу #{order_id} возникла проблема при выполнении. "
+        "Продавец уже получил уведомление и скоро поможет."
     ),
     "lots": {},
 }
@@ -100,13 +110,16 @@ def load_state() -> dict:
     if STATE_PATH.exists():
         try:
             data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            active_raw = data.get("active_orders", {})
+            active_orders_loaded = {int(k): v for k, v in active_raw.items() if str(k).isdigit()}
             return {
                 "processed_orders": set(data.get("processed_orders", [])),
                 "processed_links": set(data.get("processed_links", [])),
+                "active_orders": active_orders_loaded,
             }
         except Exception as e:
             logging.error(f"Ошибка чтения state: {e}")
-    return {"processed_orders": set(), "processed_links": set()}
+    return {"processed_orders": set(), "processed_links": set(), "active_orders": {}}
 
 
 def save_state():
@@ -117,6 +130,7 @@ def save_state():
                 {
                     "processed_orders": list(processed_orders)[-1000:],
                     "processed_links": list(processed_links)[-1000:],
+                    "active_orders": {str(k): v for k, v in active_orders.items()},
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -131,6 +145,7 @@ smm_cfg = load_smm_config()
 _state = load_state()
 processed_orders: set[str] = _state["processed_orders"]
 processed_links: set[str] = _state["processed_links"]
+active_orders: dict[int, dict] = _state["active_orders"]
 pending_link_chats: dict[int, dict] = {}
 
 
@@ -159,6 +174,12 @@ class TwiBoostAPI:
             "service": int(service_id),
             "link": link,
             "quantity": int(quantity),
+        })
+
+    def get_order_status(self, order_id: int | str) -> dict:
+        return self._post({
+            "action": "status",
+            "order": int(order_id),
         })
 
 
@@ -555,7 +576,7 @@ def get_main_keyboard() -> InlineKeyboardMarkup:
                 web_app=WebAppInfo(url=WEBAPP_URL),
             )
         ])
-    rows.append([InlineKeyboardButton(text="📈 Auto SMM (twiboost)", callback_data="smm_menu")])
+    rows.append([InlineKeyboardButton(text="📈 Auto SMM", callback_data="smm_menu")])
     rows.append([InlineKeyboardButton(text="💰 Проверить баланс", callback_data="check_balance")])
     rows.append([InlineKeyboardButton(text="📡 Статус FunPay", callback_data="check_status")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -567,7 +588,7 @@ def get_smm_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text=toggle_text, callback_data="smm_toggle")],
         [InlineKeyboardButton(text="🧪 Тест / Отладка заказов", callback_data="smm_debug")],
         [InlineKeyboardButton(text="🔄 Проверить старые заказы", callback_data="smm_scan_now")],
-        [InlineKeyboardButton(text="💰 Баланс twiboost", callback_data="smm_balance")],
+        [InlineKeyboardButton(text="💰 Баланс сервиса", callback_data="smm_balance")],
         [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back_main")],
     ])
 
@@ -590,7 +611,7 @@ def format_smm_text() -> str:
         lots_block = "<i>Пока не добавлен ни один лот.</i>"
 
     return (
-        f"📈 <b>Auto SMM (twiboost.com)</b>\n\n"
+        f"📈 <b>Auto SMM</b>\n\n"
         f"Статус: <b>{state}</b>\n"
         f"API-ключ: {key_ok}\n"
         f"💾 Хранилище: <code>{CONFIG_PATH}</code>\n"
@@ -617,11 +638,11 @@ def process_link_in_chat(chat_id: int, text: str, buyer_name: str, loop: asyncio
         return
 
     url = urls[0].rstrip(".,;!?)")
-    dedup_key = f"{chat_id}:{url}"
+    ctx = pending_link_chats.pop(chat_id)
+    dedup_key = f"{chat_id}:{ctx['order_id']}:{url}"
     if dedup_key in processed_links:
         return
 
-    ctx = pending_link_chats.pop(chat_id)
     buyer_name = ctx.get("buyer") or buyer_name or "друг"
     service_id = ctx["service_id"]
     qty = ctx["quantity"]
@@ -633,6 +654,15 @@ def process_link_in_chat(chat_id: int, text: str, buyer_name: str, loop: asyncio
             return
 
         processed_links.add(dedup_key)
+        active_orders[chat_id] = {
+            "order_id": ctx["order_id"],
+            "lot_id": ctx["lot_id"],
+            "api_order_id": int(twi_id),
+            "qty": int(qty),
+            "buyer": buyer_name,
+            "link": url,
+            "created_at": time.time(),
+        }
         save_state()
 
         reply_text = (
@@ -644,8 +674,8 @@ def process_link_in_chat(chat_id: int, text: str, buyer_name: str, loop: asyncio
         fp.send_message(chat_id, reply_text)
 
         notify = (
-            f"📈 <b>Auto SMM: заказ отправлен на twiboost!</b>\n"
-            f"🆔 twiboost ID: <code>{twi_id}</code>\n"
+            f"📈 <b>Auto SMM: заказ отправлен в работу!</b>\n"
+            f"🆔 Номер заявки: <code>{twi_id}</code>\n"
             f"🛒 FunPay заказ: <code>#{ctx['order_id']}</code> (лот <code>{ctx['lot_id']}</code>)\n"
             f"👤 Покупатель: <b>{buyer_name}</b> (<code>{chat_id}</code>)\n"
             f"🔧 Услуга: <code>{service_id}</code> | Кол-во: <code>{qty}</code>\n"
@@ -662,6 +692,136 @@ def process_link_in_chat(chat_id: int, text: str, buyer_name: str, loop: asyncio
             bot.send_message(ADMIN_ID, f"⚠️ <b>Auto SMM ошибка</b> ({url}):\n<code>{e}</code>", parse_mode="HTML"),
             loop,
         )
+
+
+
+STATUS_RU = {
+    "pending": "В очереди",
+    "in progress": "В процессе",
+    "processing": "Обрабатывается",
+    "completed": "Выполнен",
+    "done": "Выполнен",
+    "success": "Выполнен",
+    "partial": "Частично выполнен",
+    "canceled": "Отменён",
+    "cancelled": "Отменён",
+    "failed": "Ошибка",
+    "error": "Ошибка",
+}
+
+
+def handle_chat_command(chat_id: int, text: str) -> bool:
+    """Обрабатывает команды покупателя в чате FunPay (!статус, !прогресс, !помощь)."""
+    cmd = (text or "").strip().lower()
+    if cmd in ("!помощь", "!help", "!команды"):
+        fp.send_message(
+            chat_id,
+            "📌 Доступные команды:\n"
+            "• !статус — проверить текущий статус и остаток по заказу\n"
+            "• !прогресс — то же самое\n"
+            "• !помощь — показать этот список",
+        )
+        return True
+
+    if cmd not in ("!статус", "!status", "!прогресс", "!progress"):
+        return False
+
+    ao = active_orders.get(chat_id)
+    if not ao:
+        fp.send_message(chat_id, "ℹ️ Сейчас нет активных заказов в работе.")
+        return True
+
+    try:
+        st = smm.get_order_status(ao["api_order_id"])
+        raw_status = str(st.get("status") or "").strip().lower()
+        status_ru = STATUS_RU.get(raw_status, st.get("status") or "В обработке")
+        remains = st.get("remains")
+        remains_text = str(remains) if remains is not None and remains != "" else "—"
+        start_count = st.get("start_count")
+        start_text = str(start_count) if start_count is not None and start_count != "" else "—"
+
+        fp.send_message(
+            chat_id,
+            f"📊 Статус заказа #{ao['order_id']}:\n"
+            f"• Состояние: {status_ru}\n"
+            f"• Заказано: {ao['qty']}\n"
+            f"• Начальное значение: {start_text}\n"
+            f"• Осталось: {remains_text}",
+        )
+    except Exception as e:
+        logging.error(f"Ошибка проверки статуса для чата {chat_id}: {e}")
+        fp.send_message(chat_id, "⚠️ Не удалось получить статус прямо сейчас, попробуйте чуть позже.")
+    return True
+
+
+def check_active_orders(loop: asyncio.AbstractEventLoop):
+    """Фоново проверяет выполнение активных заказов и шлёт финальное сообщение."""
+    if not smm_cfg["enabled"] or not active_orders:
+        return
+
+    changed = False
+    for chat_id, ao in list(active_orders.items()):
+        try:
+            st = smm.get_order_status(ao["api_order_id"])
+        except Exception as e:
+            logging.error(f"Ошибка статуса заказа #{ao['order_id']}: {e}")
+            continue
+
+        raw_status = str(st.get("status") or "").strip().lower()
+        remains = st.get("remains")
+        remains_zero = (remains is not None and str(remains).strip() == "0")
+
+        if raw_status in ("completed", "done", "success", "partial") or remains_zero:
+            msg_text = (
+                smm_cfg.get("completed_template", DEFAULT_SMM_CONFIG["completed_template"])
+                .replace("[namebuy]", ao.get("buyer") or "друг")
+                .replace("{order_id}", str(ao["order_id"]))
+                .replace("{qty}", str(ao["qty"]))
+            )
+            try:
+                fp.send_message(chat_id, msg_text)
+            except Exception as e:
+                logging.error(f"Не удалось отправить финал в чат {chat_id}: {e}")
+
+            active_orders.pop(chat_id, None)
+            changed = True
+            asyncio.run_coroutine_threadsafe(
+                bot.send_message(
+                    ADMIN_ID,
+                    f"✅ <b>Заказ #{ao['order_id']} выполнен!</b>\n"
+                    f"👤 Покупатель: <b>{ao.get('buyer')}</b> (<code>{chat_id}</code>)\n"
+                    f"🆔 Заявка: <code>{ao['api_order_id']}</code> | Статус: <b>{STATUS_RU.get(raw_status, raw_status)}</b>\n"
+                    f"📩 Покупателю отправлена просьба подтвердить заказ и оставить отзыв.",
+                    parse_mode="HTML",
+                ),
+                loop,
+            )
+        elif raw_status in ("canceled", "cancelled", "failed", "error"):
+            fail_text = (
+                smm_cfg.get("failed_template", DEFAULT_SMM_CONFIG["failed_template"])
+                .replace("[namebuy]", ao.get("buyer") or "друг")
+                .replace("{order_id}", str(ao["order_id"]))
+            )
+            try:
+                fp.send_message(chat_id, fail_text)
+            except Exception as e:
+                logging.error(f"Не удалось отправить ошибку в чат {chat_id}: {e}")
+
+            active_orders.pop(chat_id, None)
+            changed = True
+            asyncio.run_coroutine_threadsafe(
+                bot.send_message(
+                    ADMIN_ID,
+                    f"❌ <b>Заказ #{ao['order_id']} отменён/ошибка!</b>\n"
+                    f"👤 Покупатель: <b>{ao.get('buyer')}</b> (<code>{chat_id}</code>)\n"
+                    f"🆔 Заявка: <code>{ao['api_order_id']}</code> | Статус: <b>{STATUS_RU.get(raw_status, raw_status)}</b>",
+                    parse_mode="HTML",
+                ),
+                loop,
+            )
+
+    if changed:
+        save_state()
 
 
 def check_new_paid_orders(loop: asyncio.AbstractEventLoop):
@@ -702,19 +862,7 @@ def check_new_paid_orders(loop: asyncio.AbstractEventLoop):
             "buyer": o["buyer"],
         }
 
-        already_sent_url = False
-        try:
-            hist = fp.get_chat_messages(chat_id, limit=10)
-            for msg in reversed(hist.get("messages", [])):
-                if not msg.get("is_me") and re.search(r"https?://[^\s]+", msg.get("text") or ""):
-                    process_link_in_chat(chat_id, msg["text"], o["buyer"], loop)
-                    already_sent_url = True
-                    break
-        except Exception as e:
-            logging.error(f"Ошибка проверки истории чата {chat_id}: {e}")
-
-        if already_sent_url:
-            continue
+        # Всегда просим ссылку заново для каждого нового заказа
 
         ask_text = (
             smm_cfg["ask_link_template"]
@@ -808,11 +956,15 @@ def chat_watcher(loop: asyncio.AbstractEventLoop):
                         bot.send_message(ADMIN_ID, text_to_tg, reply_markup=kb, parse_mode="HTML"),
                         loop,
                     )
-                    process_link_in_chat(cid, preview, c["name"], loop)
+                    if not handle_chat_command(cid, preview):
+                        process_link_in_chat(cid, preview, c["name"], loop)
                 last_seen[cid] = preview
 
             if tick % 2 == 0:
                 check_new_paid_orders(loop)
+
+            if tick % 6 == 0:
+                check_active_orders(loop)
 
             tick += 1
         except Exception as e:
@@ -985,14 +1137,14 @@ async def cb_smm_scan_now(callback: CallbackQuery):
 
 @dp.callback_query(F.from_user.id == ADMIN_ID, F.data == "smm_balance")
 async def cb_smm_balance(callback: CallbackQuery):
-    await callback.answer("Проверяю баланс twiboost...")
+    await callback.answer("Проверяю баланс...")
     try:
         res = await asyncio.to_thread(smm.get_balance)
         bal = res.get("balance", "?")
         cur = res.get("currency", "")
-        await callback.message.answer(f"💰 <b>Баланс twiboost:</b> {bal} {cur}", parse_mode="HTML")
+        await callback.message.answer(f"💰 <b>Баланс сервиса:</b> {bal} {cur}", parse_mode="HTML")
     except Exception as e:
-        await callback.message.answer(f"❌ Ошибка twiboost: <code>{e}</code>", parse_mode="HTML")
+        await callback.message.answer(f"❌ Ошибка проверки баланса: <code>{e}</code>", parse_mode="HTML")
 
 
 @dp.message(F.from_user.id == ADMIN_ID, Command("smm_lot_add"))
