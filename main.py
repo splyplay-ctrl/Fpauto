@@ -179,6 +179,58 @@ class DirectFunPay:
         self.user_id = None
         self.csrf_token = None
         self.balance = "0"
+        self._lot_title_cache: dict[str, tuple[float, list[str]]] = {}
+
+    def get_lot_titles(self, lot_id: str, fresh: bool = False) -> list[str]:
+        """
+        Подтягивает название лота с его публичной страницы:
+        https://funpay.com/lots/offer?id={lot_id}
+        Кэширует на 15 минут, чтобы не дёргать FunPay на каждый заказ.
+        """
+        lid = str(lot_id).strip()
+        if not lid.isdigit():
+            return []
+
+        now_ts = time.time()
+        hit = self._lot_title_cache.get(lid)
+        if not fresh and hit and (now_ts - hit[0] < 900):
+            return hit[1]
+
+        titles: list[str] = []
+        url = f"https://funpay.com/lots/offer?id={lid}"
+        try:
+            r = self.session.get(url, timeout=15)
+            if r.status_code == 200:
+                soup = BeautifulSoup(r.text, "html.parser")
+                # 1) Главный заголовок на странице лота
+                for sel in [".param-item h5", ".offer-header h1", "h1.page-header", "h1"]:
+                    for el in soup.select(sel):
+                        t = el.get_text(" ", strip=True)
+                        if t and len(t) >= 3 and t not in titles:
+                            titles.append(t)
+                # 2) meta og:title (обычно содержит точное название лота)
+                og = soup.select_one('meta[property="og:title"]')
+                if og and og.get("content"):
+                    og_t = og["content"].split("/")[0].split("—")[0].strip()
+                    if og_t and len(og_t) >= 3 and og_t not in titles:
+                        titles.append(og_t)
+                # 3) краткое описание лота (param-item с заголовком "Краткое описание")
+                for p in soup.select(".param-item"):
+                    h = p.select_one("h5")
+                    v = p.select_one("div")
+                    if h and v and ("описание" in h.get_text(strip=True).lower() or "summary" in h.get_text(strip=True).lower()):
+                        vt = v.get_text(" ", strip=True)
+                        if vt and len(vt) >= 3 and vt not in titles:
+                            titles.insert(0, vt)
+                logging.info(f"[LOT_TITLES] {lid} → {titles[:3]}")
+            else:
+                logging.warning(f"[LOT_TITLES] {lid}: статус {r.status_code} на {url}")
+        except Exception as e:
+            logging.error(f"[LOT_TITLES] {lid}: ошибка {e}")
+
+        if titles or not hit:
+            self._lot_title_cache[lid] = (now_ts, titles)
+        return titles if titles else (hit[1] if hit else [])
 
     def refresh_profile(self):
         r = self.session.get("https://funpay.com/", timeout=15)
@@ -449,10 +501,9 @@ def match_lot(lot_id: str | None, desc: str) -> tuple[str | None, str]:
     """
     Возвращает (matched_lot_id, причина совпадения).
     Приоритет:
-    1) Точный lot_id (или id раздела, если он задан как ключ)
-    2) Полное совпадение / начало названия лота (без учёта эмодзи и регистра)
-    3) Вхождение названия в описание заказа
-    4) Совпадение >= 70% слов из названия
+    1) Точный lot_id (если FunPay вернул offer_id на странице заказа)
+    2) Авто-сверка по реальному названию лота, подтянутому с /lots/offer?id={lot_id}
+    3) Сверка по вручную заданному title (начало / вхождение / >= 70% слов)
     """
     lots = smm_cfg.get("lots") or {}
     if lot_id and lot_id in lots:
@@ -466,25 +517,30 @@ def match_lot(lot_id: str | None, desc: str) -> tuple[str | None, str]:
         if lid in desc_low:
             return lid, "ID в описании"
 
-        title = (info.get("title") or "").strip()
-        title_norm = normalize_text(title)
-        if not title_norm:
-            continue
+        # Собираем кандидатов: сначала реальные названия со страницы лота, потом ручной title
+        candidates: list[tuple[str, str]] = []
+        for fetched_t in fp.get_lot_titles(lid):
+            candidates.append((fetched_t, "по странице лота"))
+        manual_t = (info.get("title") or "").strip()
+        if manual_t:
+            candidates.append((manual_t, "по названию"))
 
-        # 1) Описание начинается с твоего названия (начало лота)
-        if len(title_norm) >= 3 and desc_norm.startswith(title_norm):
-            return lid, f"по началу названия ({title})"
+        for title, src_label in candidates:
+            title_norm = normalize_text(title)
+            if not title_norm:
+                continue
 
-        # 2) Точное вхождение нормализованного названия (полное или часть)
-        if len(title_norm) >= 4 and title_norm in desc_norm:
-            return lid, f"по названию ({title})"
+            if len(title_norm) >= 3 and desc_norm.startswith(title_norm):
+                return lid, f"{src_label} (начало: {title[:35]})"
 
-        # 3) Нечёткое совпадение по словам (>= 70%)
-        title_words = [w for w in title_norm.split() if len(w) >= 2 or w.isdigit()]
-        if title_words:
-            matched = sum(1 for w in title_words if w in desc_words)
-            if matched / len(title_words) >= 0.7:
-                return lid, f"по словам ({matched}/{len(title_words)}: {title})"
+            if len(title_norm) >= 4 and title_norm in desc_norm:
+                return lid, f"{src_label} ({title[:35]})"
+
+            title_words = [w for w in title_norm.split() if len(w) >= 2 or w.isdigit()]
+            if title_words:
+                matched = sum(1 for w in title_words if w in desc_words)
+                if matched / len(title_words) >= 0.7:
+                    return lid, f"{src_label} (слова {matched}/{len(title_words)})"
 
     return None, ""
 
